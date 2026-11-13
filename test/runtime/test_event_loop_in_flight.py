@@ -258,3 +258,62 @@ def test_pp_broadcast_precedes_commit_post_processing() -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("dp_idle", [False, True])
+def test_cache_only_round_yields_after_dispatch_without_blocking_ack(
+    monkeypatch, dp_idle
+):
+    """A cache-only plan progresses before yielding; its ACK advances next round.
+
+    A DP-idle forward still runs device work and must keep the normal path.
+    """
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import tokenspeed.runtime.engine.event_loop as module
+
+    order = []
+    polls = iter([[], ["cache-ack"]])
+    loop = SimpleNamespace(
+        in_flight_depth=1,
+        _shutdown_complete=Mock(side_effect=[False, False, True]),
+        _process_new_requests=Mock(),
+        _epd_hooks=SimpleNamespace(drain_ready_embeddings=Mock()),
+        _l3_hooks=SimpleNamespace(converge_prefetches=Mock()),
+        _cache_hooks=SimpleNamespace(
+            poll_ready_events=lambda: next(polls), count_plan_ops=Mock()
+        ),
+        _pause=SimpleNamespace(forward_blocked=False, maybe_finish_drain=Mock()),
+        scheduler=SimpleNamespace(
+            next_execution_plan=lambda: SimpleNamespace(aborts=[])
+        ),
+        output_processor=SimpleNamespace(finish_scheduler_aborted_requests=Mock()),
+        _get_forward_op=lambda plan: None,
+        _get_scheduler_stats=lambda: {},
+        load_reporter=SimpleNamespace(observe=Mock()),
+        _num_running=lambda: 0,
+        _record_scheduler_iteration_metrics=Mock(),
+        has_dp=dp_idle,
+        _dp_sync_and_check=lambda op: SimpleNamespace(need_idle_forward=True),
+        _drain_in_flight=lambda queue: [],
+        _device=SimpleNamespace(
+            execute=lambda plan, forward: order.append("submit"),
+            run_idle_forward=Mock(),
+        ),
+        _eplb_hooks=SimpleNamespace(note_round=Mock()),
+        _gc_hooks=SimpleNamespace(note_round=Mock()),
+        _pd_hooks=SimpleNamespace(poll_transfer_events=lambda: []),
+        _publish_scheduler_kv_events=Mock(),
+    )
+    monkeypatch.setattr(module, "maybe_control_plane_guard", nullcontext)
+    monkeypatch.setattr(
+        module, "advance_scheduler", lambda scheduler, events: order.append(events[0])
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: order.append("yield"))
+    EventLoop.event_loop(loop)
+    assert order == (
+        ["submit", "cache-ack", "submit"]
+        if dp_idle
+        else ["submit", "yield", "cache-ack", "submit", "yield"]
+    )

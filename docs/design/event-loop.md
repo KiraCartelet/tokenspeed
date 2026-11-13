@@ -589,3 +589,13 @@ For orientation, one iteration of `event_loop`:
   cache-owning rank still enters the replica MIN; raising would hang healthy
   peers. Clients are not failed. The D role never prefetches: its admission
   probes Device only.
+
+## Cache-only round backoff
+
+After a round with no real or DP-idle forward has dispatched its cache plan,
+committed prior work and processed feedback, yield the CPU for one millisecond.
+An unblocked single-rank control loop otherwise competes for the GIL with the
+forward thread submitting Host DMA and can delay snapshot completion by seconds.
+The yield is at the round tail: cache operations still dispatch and completion
+ACKs still advance at the next round head. Paused rounds already have their own
+idle wait; real and DP-idle forwards keep their existing backpressure.

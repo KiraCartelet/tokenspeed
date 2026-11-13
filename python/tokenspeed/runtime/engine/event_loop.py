@@ -1311,6 +1311,13 @@ class EventLoop:
                 # Resolve a deferred abort/wait pause reply once in-flight work drains.
                 self._pause.maybe_finish_drain(self.scheduler)
 
+                if not paused_round and not forwarded:
+                    # Cache-only rounds must let the forward thread submit its
+                    # copies. A single-rank control loop has no collective to
+                    # release the GIL; spinning here can starve DMA submission
+                    # and delay a snapshot ACK by seconds.
+                    time.sleep(0.001)
+
     def _mark_stats_scheduled(self, forward_op) -> None:
         # Stamp the pre-forward "scheduled" time on each request's stats tracker
         # so the queue/prefill split is anchored before the forward (idempotent:
