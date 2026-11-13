@@ -1,0 +1,2127 @@
+{
+  "runs": {
+    "08b-v2-tp1-off-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 1,
+        "mode": "off",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp1-off-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 5326.365463994443,
+          "mean_wall_ms": 6322.767127421685,
+          "output_tokens_per_s": 3.163172009492568,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "capacity": 23,
+            "forward": 90,
+            "flush": 1
+          },
+          "max_allocated_bytes": 2060937216,
+          "max_reserved_bytes": 2550136832,
+          "startup_inclusive_peak_bytes": 2331025920,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3553801.10730835,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp1-snapshot-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 1,
+        "mode": "snapshot",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp1-snapshot-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 5250.8081657812,
+          "mean_wall_ms": 6342.526219901629,
+          "output_tokens_per_s": 3.153317669739203,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 93,
+            "forward": 100,
+            "writeback": 5,
+            "transfer": 59,
+            "snapshot": 27,
+            "ack_latency": 54,
+            "restore": 27,
+            "flush": 1
+          },
+          "max_allocated_bytes": 2060937216,
+          "max_reserved_bytes": 2550136832,
+          "startup_inclusive_peak_bytes": 2331025920,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554240.47339821,
+            "num_active_pages": 0,
+            "num_cached_pages": 4,
+            "num_queue_reqs": 0,
+            "empty": 12,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 1,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 106463232,
+          "restore_blob_image_bytes": 1296,
+          "snapshot_blob_image_bytes": 1296,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 213909504,
+            "l2_bytes": 402653184,
+            "snapshot_bytes": 201326592,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 710148096,
+            "device_ms": 33.11095994710922,
+            "submit_ms": 33.11136178672314,
+            "copies": 32
+          },
+          "h2d": {
+            "bytes": 569991168,
+            "device_ms": 24.094279885292053,
+            "submit_ms": 24.138909298926592,
+            "copies": 27
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 27,
+            "mean": 19.41043185070157,
+            "maximum": 62.80029006302357
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 27,
+            "mean": 19.468359269753652,
+            "maximum": 62.32562009245157
+          },
+          "restores_into_different_device_blocks": 81,
+          "block_reuse_examples": [
+            {
+              "group": 0,
+              "old_device_block": 2,
+              "new_device_block": 9,
+              "host_block": 1
+            },
+            {
+              "group": 1,
+              "old_device_block": 4,
+              "new_device_block": 11,
+              "host_block": 2
+            },
+            {
+              "group": 2,
+              "old_device_block": 6,
+              "new_device_block": 13,
+              "host_block": 3
+            }
+          ],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp2-off-2-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 2,
+        "mode": "off",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp2-off-2-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 6170.069896719522,
+          "mean_wall_ms": 7135.4946232814755,
+          "output_tokens_per_s": 2.242311268485255,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 9
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 4441.458004992455,
+          "mean_wall_ms": 5399.562426687528,
+          "output_tokens_per_s": 2.9632030775159546,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "capacity": 62,
+            "forward": 278,
+            "flush": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554489.24761173,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "capacity": 62,
+            "forward": 278,
+            "flush": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554489.24642423,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp2-off-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 2,
+        "mode": "off",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp2-off-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 6407.645445968956,
+          "mean_wall_ms": 7627.799082547426,
+          "output_tokens_per_s": 2.6219883066611502,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "capacity": 23,
+            "forward": 90,
+            "flush": 1
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3553123.45777856,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "capacity": 23,
+            "forward": 90,
+            "flush": 1
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3553123.45703278,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp2-on-0.5-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 2,
+        "mode": "on",
+        "host_ratio": 0.5,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp2-on-0.5-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 5897.312157890863,
+          "mean_wall_ms": 6876.308655625002,
+          "output_tokens_per_s": 2.32682981542889,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 9
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 4226.486933340008,
+          "mean_wall_ms": 5171.7744217409445,
+          "output_tokens_per_s": 3.09371575309621,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 74,
+            "forward": 278,
+            "writeback": 28,
+            "transfer": 28,
+            "flush": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554743.181829,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 154,
+          "max_populated_host_payload_bytes": 32120832,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 50331648,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 328163328,
+            "device_ms": 73.57904034852982,
+            "submit_ms": 78.44942016527057,
+            "copies": 28
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 74,
+            "forward": 278,
+            "writeback": 28,
+            "transfer": 28,
+            "flush": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554743.18067671,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 154,
+          "max_populated_host_payload_bytes": 32120832,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 50331648,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 328163328,
+            "device_ms": 65.29642009735107,
+            "submit_ms": 66.86894968152046,
+            "copies": 28
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp2-on-2-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 2,
+        "mode": "on",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp2-on-2-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 4106.179512157622,
+          "mean_wall_ms": 5118.662539921287,
+          "output_tokens_per_s": 3.125816534146055,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1024,
+            1024,
+            1024
+          ],
+          "prefix_hits": 3,
+          "prefix_misses": 6
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 4252.319795079529,
+          "mean_wall_ms": 5257.854206720367,
+          "output_tokens_per_s": 3.0430665003128987,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 65,
+            "forward": 275,
+            "writeback": 13,
+            "transfer": 85,
+            "flush": 3,
+            "loadback": 3,
+            "ack_latency": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554608.93015082,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 101081088,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 201326592,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 197775360,
+            "device_ms": 50.628860771656036,
+            "submit_ms": 51.23996967449784,
+            "copies": 13
+          },
+          "h2d": {
+            "bytes": 48181248,
+            "device_ms": 15.53375993669033,
+            "submit_ms": 15.921319369226694,
+            "copies": 72
+          },
+          "loadback_ack_latency_ms": {
+            "count": 3,
+            "mean": 878.6283200606704,
+            "maximum": 889.2464502714574
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 65,
+            "forward": 275,
+            "writeback": 13,
+            "transfer": 85,
+            "flush": 3,
+            "loadback": 3,
+            "ack_latency": 3
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554608.9289248,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 101081088,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 201326592,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 197775360,
+            "device_ms": 38.86302003264427,
+            "submit_ms": 40.16606882214546,
+            "copies": 13
+          },
+          "h2d": {
+            "bytes": 48181248,
+            "device_ms": 15.175459943711758,
+            "submit_ms": 15.453129541128874,
+            "copies": 72
+          },
+          "loadback_ack_latency_ms": {
+            "count": 3,
+            "mean": 877.1927165798843,
+            "maximum": 887.8482598811388
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "08b-v2-tp2-snapshot-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-0.8B",
+        "tp": 2,
+        "mode": "snapshot",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/08b-v2-tp2-snapshot-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 5472.761113848537,
+          "mean_wall_ms": 6872.983045061119,
+          "output_tokens_per_s": 2.9099446148600454,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 103,
+            "forward": 103,
+            "writeback": 5,
+            "transfer": 72,
+            "snapshot": 32,
+            "ack_latency": 64,
+            "restore": 32,
+            "flush": 1
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554352.38511129,
+            "num_active_pages": 0,
+            "num_cached_pages": 4,
+            "num_queue_reqs": 0,
+            "empty": 12,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 2,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 53231616,
+          "restore_blob_image_bytes": 1536,
+          "snapshot_blob_image_bytes": 1536,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 201326592,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 407851008,
+            "device_ms": 81.86440044641495,
+            "submit_ms": 82.30225136503577,
+            "copies": 37
+          },
+          "h2d": {
+            "bytes": 347541504,
+            "device_ms": 68.80726075172424,
+            "submit_ms": 69.1279019229114,
+            "copies": 35
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 32,
+            "mean": 19.064454128965735,
+            "maximum": 80.72668965905905
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 32,
+            "mean": 43.92799441120587,
+            "maximum": 851.1161301285028
+          },
+          "restores_into_different_device_blocks": 93,
+          "block_reuse_examples": [
+            {
+              "group": 0,
+              "old_device_block": 2,
+              "new_device_block": 9,
+              "host_block": 1
+            },
+            {
+              "group": 1,
+              "old_device_block": 4,
+              "new_device_block": 11,
+              "host_block": 2
+            },
+            {
+              "group": 2,
+              "old_device_block": 6,
+              "new_device_block": 13,
+              "host_block": 3
+            }
+          ],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 103,
+            "forward": 103,
+            "writeback": 5,
+            "transfer": 72,
+            "snapshot": 32,
+            "ack_latency": 64,
+            "restore": 32,
+            "flush": 1
+          },
+          "max_allocated_bytes": 1210827264,
+          "max_reserved_bytes": 1545601024,
+          "startup_inclusive_peak_bytes": 1446313984,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554352.38391168,
+            "num_active_pages": 0,
+            "num_cached_pages": 4,
+            "num_queue_reqs": 0,
+            "empty": 12,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 2,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 53231616,
+          "restore_blob_image_bytes": 1536,
+          "snapshot_blob_image_bytes": 1536,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 106954752,
+            "l2_bytes": 201326592,
+            "snapshot_bytes": 100663296,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 407851008,
+            "device_ms": 71.8317198753357,
+            "submit_ms": 72.31415063142776,
+            "copies": 37
+          },
+          "h2d": {
+            "bytes": 347541504,
+            "device_ms": 58.73692008852959,
+            "submit_ms": 59.91493910551071,
+            "copies": 35
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 32,
+            "mean": 19.09639399673324,
+            "maximum": 82.58754992857575
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 32,
+            "mean": 43.5461080778623,
+            "maximum": 849.7040001675487
+          },
+          "restores_into_different_device_blocks": 93,
+          "block_reuse_examples": [
+            {
+              "group": 0,
+              "old_device_block": 2,
+              "new_device_block": 9,
+              "host_block": 1
+            },
+            {
+              "group": 1,
+              "old_device_block": 4,
+              "new_device_block": 11,
+              "host_block": 2
+            },
+            {
+              "group": 2,
+              "old_device_block": 6,
+              "new_device_block": 13,
+              "host_block": 3
+            }
+          ],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "4b-v2-tp2-off-2-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-4B",
+        "tp": 2,
+        "mode": "off",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/4b-v2-tp2-off-2-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 7901.792103321188,
+          "mean_wall_ms": 9194.870802211679,
+          "output_tokens_per_s": 1.740100578264945,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 9
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 6012.472083404039,
+          "mean_wall_ms": 7316.874786590536,
+          "output_tokens_per_s": 2.1867259542725566,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "capacity": 62,
+            "forward": 278,
+            "flush": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554481.68832524,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "capacity": 62,
+            "forward": 278,
+            "flush": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554481.68887986,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "4b-v2-tp2-off-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-4B",
+        "tp": 2,
+        "mode": "off",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/4b-v2-tp2-off-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 7218.511491920799,
+          "mean_wall_ms": 8674.780517350882,
+          "output_tokens_per_s": 2.305533835697278,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "capacity": 23,
+            "forward": 90,
+            "flush": 1
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3553092.20907242,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "capacity": 23,
+            "forward": 90,
+            "flush": 1
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3553092.20765621,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 0,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 0,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "d2h": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "4b-v2-tp2-on-0.5-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-4B",
+        "tp": 2,
+        "mode": "on",
+        "host_ratio": 0.5,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/4b-v2-tp2-on-0.5-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 7844.1943155808585,
+          "mean_wall_ms": 9115.597009969255,
+          "output_tokens_per_s": 1.755233363486959,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 9
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 5788.752736678968,
+          "mean_wall_ms": 7055.57960504666,
+          "output_tokens_per_s": 2.267708805745122,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 70,
+            "forward": 278,
+            "writeback": 28,
+            "transfer": 28,
+            "flush": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554799.76855396,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 154,
+          "max_populated_host_payload_bytes": 85065728,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 134217728,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 868614144,
+            "device_ms": 81.73710098862648,
+            "submit_ms": 89.35275860130787,
+            "copies": 28
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 70,
+            "forward": 278,
+            "writeback": 28,
+            "transfer": 28,
+            "flush": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554799.76919661,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 154,
+          "max_populated_host_payload_bytes": 85065728,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 134217728,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 868614144,
+            "device_ms": 100.89248034358025,
+            "submit_ms": 101.49648040533066,
+            "copies": 28
+          },
+          "h2d": {
+            "bytes": 0,
+            "device_ms": 0,
+            "submit_ms": 0,
+            "copies": 0
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "4b-v2-tp2-on-2-matrix": {
+      "args": {
+        "model": "models/Qwen3.5-4B",
+        "tp": 2,
+        "mode": "on",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/4b-v2-tp2-on-2-matrix.jsonl",
+        "suite": "matrix"
+      },
+      "phases": {
+        "high": {
+          "requests": 9,
+          "mean_ttft_ms": 5410.252935563524,
+          "mean_wall_ms": 6687.675186743339,
+          "output_tokens_per_s": 2.3924606912303457,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1024,
+            1024,
+            1024
+          ],
+          "prefix_hits": 3,
+          "prefix_misses": 6
+        },
+        "low": {
+          "requests": 6,
+          "mean_ttft_ms": 6047.205944933618,
+          "mean_wall_ms": 7324.770476591463,
+          "output_tokens_per_s": 2.1843687868627253,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "prefix_hits": 0,
+          "prefix_misses": 6
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 65,
+            "forward": 275,
+            "writeback": 13,
+            "transfer": 109,
+            "flush": 3,
+            "loadback": 3,
+            "ack_latency": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554629.37248082,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 267780096,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 536870912,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 523567104,
+            "device_ms": 62.19674038887024,
+            "submit_ms": 62.46154010295868,
+            "copies": 13
+          },
+          "h2d": {
+            "bytes": 127598592,
+            "device_ms": 20.4050200805068,
+            "submit_ms": 20.555277355015278,
+            "copies": 96
+          },
+          "loadback_ack_latency_ms": {
+            "count": 3,
+            "mean": 1157.989546501388,
+            "maximum": 1175.8921695873141
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 65,
+            "forward": 275,
+            "writeback": 13,
+            "transfer": 109,
+            "flush": 3,
+            "loadback": 3,
+            "ack_latency": 3
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554629.37125719,
+            "num_active_pages": 0,
+            "num_cached_pages": 13,
+            "num_queue_reqs": 0,
+            "empty": 3,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 4,
+          "max_active_blocks": 12,
+          "max_suspended": 0,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 267780096,
+          "restore_blob_image_bytes": 0,
+          "snapshot_blob_image_bytes": 0,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 536870912,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 523567104,
+            "device_ms": 59.70760095119476,
+            "submit_ms": 60.958880465477705,
+            "copies": 13
+          },
+          "h2d": {
+            "bytes": 127598592,
+            "device_ms": 19.937719970941544,
+            "submit_ms": 20.138691179454327,
+            "copies": 96
+          },
+          "loadback_ack_latency_ms": {
+            "count": 3,
+            "mean": 1156.55437996611,
+            "maximum": 1173.950610216707
+          },
+          "restore_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restores_into_different_device_blocks": 0,
+          "block_reuse_examples": [],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    },
+    "4b-v2-tp2-snapshot-smoke": {
+      "args": {
+        "model": "models/Qwen3.5-4B",
+        "tp": 2,
+        "mode": "snapshot",
+        "host_ratio": 2.0,
+        "device_tokens": 16384,
+        "length": 1152,
+        "output": "artifacts/hw3/4b-v2-tp2-snapshot-smoke.jsonl",
+        "suite": "smoke"
+      },
+      "phases": {
+        "correctness": {
+          "requests": 5,
+          "mean_ttft_ms": 8104.8146879300475,
+          "mean_wall_ms": 10064.934049965814,
+          "output_tokens_per_s": 1.9870969745765925,
+          "cached_tokens": [
+            0,
+            0,
+            0,
+            1024,
+            0
+          ],
+          "prefix_hits": 1,
+          "prefix_misses": 4
+        }
+      },
+      "ranks": [
+        {
+          "rank": 0,
+          "operations": {
+            "allocation": 1,
+            "capacity": 130,
+            "forward": 102,
+            "writeback": 5,
+            "transfer": 108,
+            "snapshot": 50,
+            "ack_latency": 100,
+            "restore": 50,
+            "flush": 1
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554310.37341955,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 2,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 140771328,
+          "restore_blob_image_bytes": 2400,
+          "snapshot_blob_image_bytes": 2400,
+          "allocation": {
+            "rank": 0,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 536870912,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 1578041344,
+            "device_ms": 163.79667961597443,
+            "submit_ms": 164.49452936649323,
+            "copies": 55
+          },
+          "h2d": {
+            "bytes": 1418395648,
+            "device_ms": 134.7407200038433,
+            "submit_ms": 134.9856690503657,
+            "copies": 53
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 50,
+            "mean": 4.54796421341598,
+            "maximum": 5.641680210828781
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 50,
+            "mean": 27.539407182484865,
+            "maximum": 1134.2980698682368
+          },
+          "restores_into_different_device_blocks": 80,
+          "block_reuse_examples": [
+            {
+              "group": 0,
+              "old_device_block": 2,
+              "new_device_block": 9,
+              "host_block": 1
+            },
+            {
+              "group": 1,
+              "old_device_block": 4,
+              "new_device_block": 11,
+              "host_block": 2
+            },
+            {
+              "group": 2,
+              "old_device_block": 6,
+              "new_device_block": 13,
+              "host_block": 3
+            }
+          ],
+          "idle_resources_released": true
+        },
+        {
+          "rank": 1,
+          "operations": {
+            "allocation": 1,
+            "capacity": 130,
+            "forward": 102,
+            "writeback": 5,
+            "transfer": 108,
+            "snapshot": 50,
+            "ack_latency": 100,
+            "restore": 50,
+            "flush": 1
+          },
+          "max_allocated_bytes": 4872441344,
+          "max_reserved_bytes": 5385486336,
+          "startup_inclusive_peak_bytes": 5129759744,
+          "final_capacity": {
+            "kind": "capacity",
+            "monotonic": 3554310.37317984,
+            "num_active_pages": 0,
+            "num_cached_pages": 10,
+            "num_queue_reqs": 0,
+            "empty": 6,
+            "available": 16,
+            "snapshot_free": 16,
+            "host_pinned": 0,
+            "suspended": 0
+          },
+          "min_available_blocks": 1,
+          "max_active_blocks": 15,
+          "max_suspended": 2,
+          "host_entry_replacements": 0,
+          "max_populated_host_payload_bytes": 140771328,
+          "restore_blob_image_bytes": 2400,
+          "snapshot_blob_image_bytes": 2400,
+          "allocation": {
+            "rank": 1,
+            "device_cache_bytes": 285212672,
+            "l2_bytes": 536870912,
+            "snapshot_bytes": 268435456,
+            "blob_bytes": 240
+          },
+          "d2h": {
+            "bytes": 1578041344,
+            "device_ms": 118.2424601316452,
+            "submit_ms": 120.55605091154575,
+            "copies": 55
+          },
+          "h2d": {
+            "bytes": 1418395648,
+            "device_ms": 118.56834030151367,
+            "submit_ms": 118.89292160049081,
+            "copies": 53
+          },
+          "loadback_ack_latency_ms": {
+            "count": 0,
+            "mean": null,
+            "maximum": null
+          },
+          "restore_ack_latency_ms": {
+            "count": 50,
+            "mean": 4.489503828808665,
+            "maximum": 4.929000046104193
+          },
+          "snapshot_ack_latency_ms": {
+            "count": 50,
+            "mean": 27.45195535942912,
+            "maximum": 1133.8211600668728
+          },
+          "restores_into_different_device_blocks": 80,
+          "block_reuse_examples": [
+            {
+              "group": 0,
+              "old_device_block": 2,
+              "new_device_block": 9,
+              "host_block": 1
+            },
+            {
+              "group": 1,
+              "old_device_block": 4,
+              "new_device_block": 11,
+              "host_block": 2
+            },
+            {
+              "group": 2,
+              "old_device_block": 6,
+              "new_device_block": 13,
+              "host_block": 3
+            }
+          ],
+          "idle_resources_released": true
+        }
+      ],
+      "rank_positions_identical": true
+    }
+  },
+  "comparisons": [
+    {
+      "reference": "08b-v2-tp1-off-smoke",
+      "candidate": "08b-v2-tp1-snapshot-smoke",
+      "equal": 6,
+      "total": 6,
+      "differences": []
+    },
+    {
+      "reference": "08b-v2-tp2-off-2-matrix",
+      "candidate": "08b-v2-tp2-on-0.5-matrix",
+      "equal": 16,
+      "total": 16,
+      "differences": []
+    },
+    {
+      "reference": "08b-v2-tp2-off-2-matrix",
+      "candidate": "08b-v2-tp2-on-2-matrix",
+      "equal": 16,
+      "total": 16,
+      "differences": []
+    },
+    {
+      "reference": "08b-v2-tp2-off-smoke",
+      "candidate": "08b-v2-tp2-snapshot-smoke",
+      "equal": 6,
+      "total": 6,
+      "differences": []
+    },
+    {
+      "reference": "4b-v2-tp2-off-2-matrix",
+      "candidate": "4b-v2-tp2-on-0.5-matrix",
+      "equal": 16,
+      "total": 16,
+      "differences": []
+    },
+    {
+      "reference": "4b-v2-tp2-off-2-matrix",
+      "candidate": "4b-v2-tp2-on-2-matrix",
+      "equal": 16,
+      "total": 16,
+      "differences": []
+    },
+    {
+      "reference": "4b-v2-tp2-off-smoke",
+      "candidate": "4b-v2-tp2-snapshot-smoke",
+      "equal": 6,
+      "total": 6,
+      "differences": []
+    }
+  ]
+}
