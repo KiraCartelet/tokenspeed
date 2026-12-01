@@ -52,7 +52,9 @@ class QualityTest(unittest.TestCase):
                 "已签收",
             ]
         )
-        run_quality(engine, FakeTokenizer(), lambda **row: rows.append(row))
+        run_quality(
+            engine, FakeTokenizer(), lambda **row: rows.append(row), repeat_format=False
+        )
         self.assertIsNone(rows[0]["answer"])
         self.assertFalse(rows[0]["passed"])
         self.assertTrue(rows[1]["passed"])

@@ -23,7 +23,7 @@
 import json
 
 
-def run_quality(engine, tok, emit):
+def run_quality(engine, tok, emit, *, repeat_format):
     for order, status in [("3261", "运输中"), ("5079", "已签收")]:
         messages = [
             {
@@ -65,6 +65,13 @@ def run_quality(engine, tok, emit):
                     },
                 ]
             )
+            if repeat_format:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "请逐字复制工具结果中 status 字段的值作为最终答复。不要添加引号、订单号、标点或其他文字。",
+                    }
+                )
             answer = respond()
         emit(
             kind="quality",

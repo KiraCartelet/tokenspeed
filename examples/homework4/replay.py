@@ -38,6 +38,7 @@ def main():
     parser.add_argument("tier", choices=["device", "host"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--quality-only", action="store_true")
+    parser.add_argument("--repeat-format", action="store_true")
     parser.add_argument("--prime", action="store_true")
     parser.add_argument("--soak", action="store_true")
     args = parser.parse_args()
@@ -165,7 +166,7 @@ def main():
             if args.quality_only:
                 from quality import run_quality
 
-                run_quality(engine, tok, emit)
+                run_quality(engine, tok, emit, repeat_format=args.repeat_format)
                 emit(kind="done")
                 return
 

@@ -19,3 +19,6 @@
   RSS 加总可能重复计算共享页。AICore、HBM 包含同卡其他进程。
 - `python examples/homework4/summarize.py artifacts/hw4-new` 汇总带 done 标记的回放。
   分位数采用 nearest rank，详情见作业四报告。
+
+质量用例另外提供 `--quality-only --repeat-format`，在工具结果之后再明确要求逐字返回状态。
+此实验单列计分，不改动原始严格判据，也不计入性能加速比。

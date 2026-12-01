@@ -20,3 +20,6 @@ done
 for model in 0.8B 4B 9B 27B; do
   python examples/homework4/replay.py "models/Qwen3.5-$model" host "$dst/$model-quality.jsonl" --quality-only >"$dst/$model-quality.log" 2>&1
 done
+for model in 0.8B 4B 9B 27B; do
+  python examples/homework4/replay.py "models/Qwen3.5-$model" device "$dst/$model-quality-base.jsonl" --quality-only >"$dst/$model-quality-base.log" 2>&1
+done
