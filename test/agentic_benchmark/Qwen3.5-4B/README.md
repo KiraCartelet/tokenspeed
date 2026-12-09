@@ -1,0 +1,103 @@
+# Qwen3.5-4B agentic baseline on Ascend
+
+Baseline for multi-turn agent serving of
+[Qwen/Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) on two Ascend 910C
+chips (TP=2). The server uses the eager BF16 path validated in
+`examples/homework1`–`homework4`, so results compare with those numbers.
+
+## Workload
+
+The CI SWE-Smith conversations (`lightseekorg/agentic-dataset`, the same
+revision as the other agentic benchmarks) are retokenized with the Qwen3.5
+tokenizer by the Qwen3.8 benchmark's `build_dataset.py`. Conversation order and
+turn counts (10–15) are kept. Budgets are scaled down for NPU prefill speed;
+all of them live in `tokenspeed/model_config.sh`:
+
+| Setting | Value |
+| --- | --- |
+| First prompt, chat template included | 4,000 tokens |
+| Growth per later turn | at most 512 tokens |
+| Output per turn | 128 tokens, `ignore_eos=true` |
+| Thinking | off (`chat_template_kwargs.enable_thinking=false`) |
+
+EvalScope `--multi-turn` replays each conversation closed-loop: every turn
+resends the full history plus the real generated replies, so prompts grow to
+roughly 13K tokens and each turn shares its prefix with the previous one. There
+is no tool latency between turns.
+
+The reusable prefix of a turn ends 4 tokens before the previous prompt ends:
+the generation prompt carries an empty `<think>\n\n</think>\n\n` block that
+the history rendering drops. Qwen3.5 resumes only from a 128-aligned GDN state
+checkpoint at the end of the previous prompt, so a prompt that ends fewer than 4
+tokens past a multiple of 128 is not reused at all. The first-turn budget avoids
+that alignment; in other turns it remains, as in real traffic.
+
+| Phase | Concurrency | Conversations | Dataset offset |
+| --- | --- | --- | --- |
+| Warmup | 2 | 2 | 68 |
+| Benchmark | 1 / 2 / 4 / 8 | 4 / 4 / 8 / 16 | 0 / 4 / 8 / 16 |
+
+## Server
+
+`tokenspeed/configs/attn_tp2.sh MAX_TOTAL_TOKENS` launches
+`python3 -m tokenspeed.cli serve` with: TP=2, BF16, `mha` attention, greedy
+sampling, eager mode (no prefill/decode graphs), 2,048-token chunked prefill,
+128-token prefix granularity, device prefix cache on, Host KVStore off, at most
+8 sequences and a 16,384-token model length. The gateway health probe timeout
+is raised to 300 s: a 2,048-token prefill step takes about 30 s on this path,
+and the default 5 s probe would mark the only worker unhealthy mid-sweep.
+
+Two cache pool profiles select `--max-total-tokens`. The pool is cut into
+1,024-token LCM blocks; besides KV, each running request and each cached prefix
+boundary holds whole blocks for the GDN recurrent state of the 24 linear
+attention layers, so capacity is smaller than the token count suggests:
+
+| Profile | Tokens (blocks) | Purpose |
+| --- | --- | --- |
+| `ample` | 524,288 (512) | All 8 concurrent conversations and their prefixes stay resident |
+| `tight` | 131,072 (128) | Concurrency 8 evicts and recomputes prefixes |
+
+## Run
+
+Activate the TokenSpeed NPU environment and pick two free chips of one card
+(the host is shared; check `npu-smi info` first):
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/prepare.sh       # network, no NPU
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh ample tight
+```
+
+`prepare.sh` installs EvalScope into `tokenspeed/.venv-evalscope`, downloads the
+dataset, weights and tokenizer, and builds `tokenspeed/data/agentic_dataset.json`.
+`agentic_bench.sh` reruns it (cached), then per profile starts the server, waits
+for `/readiness`, runs `run_benchmark.sh`, and stops the server.
+
+To replay against a server you started yourself with `configs/attn_tp2.sh`:
+
+```bash
+BENCH_DIR="$PWD/test/agentic_benchmark/Qwen3.5-4B/tokenspeed"
+SWEEP_DIR=$(mktemp -d "$BENCH_DIR/outputs/manual_XXXXXX")
+bash "$BENCH_DIR/run_benchmark.sh" "$BENCH_DIR/.venv-evalscope/bin/evalscope" \
+    "$BENCH_DIR/data/agentic_dataset.json" "$SWEEP_DIR" attn_tp2_ample
+python3 "$BENCH_DIR/collect_outputs.py" "$SWEEP_DIR" \
+    --configs attn_tp2_ample --expected-concurrencies 1 2 4 8
+```
+
+## Results
+
+Outputs go to `tokenspeed/outputs/<UTC timestamp>_<suffix>/`: per-profile server,
+warmup and benchmark logs, EvalScope JSON/SQLite artifacts, `summary.csv` and
+`turns.csv`. Failed requests or a missing concurrency fail the collection.
+
+| `summary.csv` column | Definition |
+| --- | --- |
+| `Requests` | Successful turn requests |
+| `TTFT P50/P95 (ms)` | Nearest-rank percentiles over all turns |
+| `TPOT (ms)`, `Latency (tps/user)` | EvalScope TPOT and `1000 / TPOT` |
+| `Output (tok/s)` | EvalScope output throughput |
+| `Throughput (tps/chip)` | EvalScope total (input + output) throughput / 2 |
+| `Approx Cache Hit` | EvalScope `KV Cache Hit Rate (%)` |
+
+`turns.csv` breaks TTFT down by turn index (1 + assistant replies in the
+history) with the mean prompt length, showing how latency grows with context.
