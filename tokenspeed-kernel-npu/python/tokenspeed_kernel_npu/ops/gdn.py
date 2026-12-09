@@ -71,20 +71,29 @@ def gdn_prefill(
     gates = beta[0].float()
     # Right insertion skips empty sequences, including repeated leading bounds.
     # All indexing stays on device; no sequence lengths are copied to the host.
-    sequence_ids = torch.searchsorted(
-        cu_seqlens[1:].contiguous(),
-        torch.arange(tokens, device=q.device, dtype=cu_seqlens.dtype),
-        right=True,
-    )
+    single_sequence = sequences == 1
+    if single_sequence:
+        current = state[0]
+    else:
+        sequence_ids = torch.searchsorted(
+            cu_seqlens[1:].contiguous(),
+            torch.arange(tokens, device=q.device, dtype=cu_seqlens.dtype),
+            right=True,
+        )
     for token in range(tokens):
-        index = sequence_ids[token : token + 1]
-        current = state.index_select(0, index)[0] * decay[token, :, None, None]
+        if not single_sequence:
+            index = sequence_ids[token : token + 1]
+            current = state.index_select(0, index)[0]
+        current = current * decay[token, :, None, None]
         key = k_work[token]
         delta = values[token] - (current * key[:, None, :]).sum(-1)
         delta = delta * gates[token, :, None]
         current = current + delta[:, :, None] * key[:, None, :]
         out[0, token] = (current * q_work[token, :, None, :]).sum(-1)
-        state.index_copy_(0, index, current.unsqueeze(0))
+        if not single_sequence:
+            state.index_copy_(0, index, current.unsqueeze(0))
+    if single_sequence:
+        state = current.unsqueeze(0)
     final = state.to(initial_state.dtype) if output_final_state else None
     return out, final
 
