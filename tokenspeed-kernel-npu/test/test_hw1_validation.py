@@ -118,6 +118,39 @@ class HomeworkValidation(unittest.TestCase):
                     saved, state.cpu(), f"chunk_state_{length}", atol=0.0001, rtol=0.001
                 )
 
+    def test_gdn_prefill_tp2_resumed_turn(self):
+        # TP2 on Qwen3.5-4B: each Q/K head serves two independent value heads.
+        # Use strided views to exercise callers that split a packed projection.
+        n = 660
+        packed = torch.randn(n, 32, 128).bfloat16()
+        q, k, v = packed.split([8, 8, 16], dim=1)
+        g = -torch.rand(n, 16) * 0.01
+        beta = torch.rand(n, 16)
+        initial = torch.randn(16, 128, 128) * 0.01
+        expected, state = reference(
+            q.repeat_interleave(2, dim=1),
+            k.repeat_interleave(2, dim=1),
+            v,
+            g,
+            beta,
+            initial,
+        )
+        qq, kk, vv = packed.npu().unsqueeze(0).split([8, 8, 16], dim=2)
+        out, final = gdn_prefill(
+            qq,
+            kk,
+            vv,
+            g[None].npu(),
+            beta[None].npu(),
+            initial_state=initial[None].npu(),
+            cu_seqlens=torch.tensor([0, n], dtype=torch.int32, device="npu"),
+            scale=None,
+            qk_l2norm=True,
+            output_final_state=True,
+        )
+        check(out[0], expected, "resumed_turn", atol=0.002, rtol=0.01)
+        check(final[0], state, "resumed_turn_state", atol=0.0001, rtol=0.001)
+
     def test_gdn_decode_multistep_and_slots(self):
         pool = (torch.randn(4, 16, 128, 128) * 0.01).npu()
         untouched = pool.cpu().clone()

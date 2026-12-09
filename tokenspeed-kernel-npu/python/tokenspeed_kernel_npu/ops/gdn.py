@@ -25,6 +25,61 @@ import torch_npu
 from tokenspeed_kernel_npu._triton import tl, triton
 
 
+@triton.jit
+def _prefill_scan(
+    Q,
+    K,
+    V,
+    G,
+    Beta,
+    Initial,
+    Bounds,
+    Out,
+    Final,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SCALE: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    STORE_FINAL: tl.constexpr,
+):
+    # Each value row has an independent recurrence over the full key width.
+    # Keep a tile of these rows local across the whole sequence.
+    tile = tl.program_id(0)
+    vh = tl.program_id(1)
+    seq = tl.program_id(2)
+    kh = vh // (HV // H)
+    cols = tl.arange(0, BK)
+    rows = tile * BV + tl.arange(0, BV)
+    offsets = ((seq * HV + vh) * DV + rows[:, None]) * DK + cols[None, :]
+    valid = (rows[:, None] < DV) & (cols[None, :] < DK)
+    state = tl.load(Initial + offsets, valid, other=0).to(tl.float32)
+    start = tl.load(Bounds + seq)
+    end = tl.load(Bounds + seq + 1)
+    for t in range(start, end):
+        qk_offsets = (t * H + kh) * DK + cols
+        q = tl.load(Q + qk_offsets, cols < DK, other=0).to(tl.float32)
+        k = tl.load(K + qk_offsets, cols < DK, other=0).to(tl.float32)
+        if NORMALIZE:
+            q = q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)
+            k = k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)
+        q = q * SCALE
+        gate_offset = t * HV + vh
+        v_offsets = gate_offset * DV + rows
+        v = tl.load(V + v_offsets, rows < DV, other=0).to(tl.float32)
+        decay = tl.exp(tl.load(G + gate_offset).to(tl.float32))
+        gate = tl.load(Beta + gate_offset).to(tl.float32)
+        state = state * decay
+        delta = (v - tl.sum(state * k[None, :], 1)) * gate
+        state = state + delta[:, None] * k[None, :]
+        tl.store(Out + v_offsets, tl.sum(state * q[None, :], 1), rows < DV)
+    if STORE_FINAL:
+        tl.store(Final + offsets, state, valid)
+
+
 def gdn_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -58,43 +113,37 @@ def gdn_prefill(
     if g.shape != (1, tokens, value_heads) or beta.shape != g.shape:
         raise ValueError("Invalid GDN gate shapes")
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    state = initial_state.float().clone()
-    q_work, k_work = q[0].float(), k[0].float()
-    if qk_l2norm:
-        q_work = q_work * torch.rsqrt(q_work.square().sum(-1, keepdim=True) + 1e-6)
-        k_work = k_work * torch.rsqrt(k_work.square().sum(-1, keepdim=True) + 1e-6)
-    q_work = q_work.repeat_interleave(value_heads // heads, dim=1)
-    k_work = k_work.repeat_interleave(value_heads // heads, dim=1)
-    q_work = q_work * (key_dim**-0.5 if scale is None else scale)
-    values = v[0].float()
-    decay = g[0].float().exp()
-    gates = beta[0].float()
-    # Right insertion skips empty sequences, including repeated leading bounds.
-    # All indexing stays on device; no sequence lengths are copied to the host.
-    single_sequence = sequences == 1
-    if single_sequence:
-        current = state[0]
-    else:
-        sequence_ids = torch.searchsorted(
-            cu_seqlens[1:].contiguous(),
-            torch.arange(tokens, device=q.device, dtype=cu_seqlens.dtype),
-            right=True,
-        )
-    for token in range(tokens):
-        if not single_sequence:
-            index = sequence_ids[token : token + 1]
-            current = state.index_select(0, index)[0]
-        current = current * decay[token, :, None, None]
-        key = k_work[token]
-        delta = values[token] - (current * key[:, None, :]).sum(-1)
-        delta = delta * gates[token, :, None]
-        current = current + delta[:, :, None] * key[:, None, :]
-        out[0, token] = (current * q_work[token, :, None, :]).sum(-1)
-        if not single_sequence:
-            state.index_copy_(0, index, current.unsqueeze(0))
-    if single_sequence:
-        state = current.unsqueeze(0)
-    final = state.to(initial_state.dtype) if output_final_state else None
+    if not tokens:
+        return out, initial_state.clone() if output_final_state else None
+    final = (
+        torch.empty_like(initial_state, memory_format=torch.contiguous_format)
+        if output_final_state
+        else None
+    )
+    # A tile writes a full 32-byte BF16 output segment. At TP2 this leaves
+    # 128 independent tiles for one conversation, with 8 KiB of state each.
+    bv = 16
+    _prefill_scan[(triton.cdiv(value_dim, bv), value_heads, sequences)](
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        g.contiguous(),
+        beta.contiguous(),
+        initial_state.contiguous(),
+        cu_seqlens.contiguous(),
+        out,
+        final if output_final_state else out,
+        heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        triton.next_power_of_2(key_dim),
+        bv,
+        key_dim**-0.5 if scale is None else scale,
+        qk_l2norm,
+        output_final_state,
+        enable_fp_fusion=False,
+    )
     return out, final
 
 

@@ -33,6 +33,27 @@ For the complete Qwen3-0.6B launch command, ACL Graph capture sizes, serving
 limits, and a request example, see the
 [Ascend model recipe](../docs/recipes/models.md#qwen3-06b-on-ascend-npu).
 
+## Qwen3.5 GDN prefill
+
+The prefill kernel scans tokens in order on the NPU. Each Triton program
+owns independent value rows of one sequence and value head. It keeps its
+recurrent state in FP32 across tokens and writes a separate final state
+only when requested. Packed sequence bounds stay on device. This needs no
+`aclnnChunkGatedDeltaRule` and does not change decode or checkpoint placement.
+
+Before timing it, use one visible chip and run
+`python -m pytest -q tokenspeed-kernel-npu/test/test_hw1_validation.py -k 'gdn and (prefill or packed)'`
+with the source paths and CANN environment above. This compares outputs and
+final states against CPU FP32, including a resumed turn with the TP2 head
+layout.
+
+For end-to-end A/B, run the [4B agentic sweep](../test/agentic_benchmark/Qwen3.5-4B/README.md)
+on both revisions with the same two chips, dataset and `ample` profile. Check
+request success, actual token counts, generated tokens and cache hits before
+comparing first-turn and resumed-turn TTFT in `turns.csv` at each concurrency.
+Measure steady-state separately from JIT warmup. Decode TPOT alone is not a
+measure of prefill performance.
+
 ## Serving dependencies in a source checkout
 
 When running TokenSpeed directly from a checkout through `PYTHONPATH`, install
