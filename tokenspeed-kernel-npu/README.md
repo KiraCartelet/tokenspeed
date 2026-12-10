@@ -54,6 +54,11 @@ comparing first-turn and resumed-turn TTFT in `turns.csv` at each concurrency.
 Measure steady-state separately from JIT warmup. Decode TPOT alone is not a
 measure of prefill performance.
 
+## Qwen3.5 full attention
+
+For head-dimension-256 MHA prefill, equal-length packed requests
+reshape directly to BSH; ragged Q/K/V share the same device padding indices.
+
 ## Qwen3.5 MLP
 
 The dense BF16 MLP uses the native `npu_swiglu` for unclamped activations;

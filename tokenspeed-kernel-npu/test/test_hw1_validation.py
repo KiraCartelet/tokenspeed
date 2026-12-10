@@ -218,7 +218,7 @@ class HomeworkValidation(unittest.TestCase):
         torch.testing.assert_close(pool.cpu(), before, atol=0, rtol=0)
 
     def test_mha_256_varlen(self):
-        for lengths in ([1], [3, 5], [127, 129]):
+        for lengths in ([1], [33], [33, 33], [3, 5], [127, 129]):
             with self.subTest(lengths=lengths):
                 total = sum(lengths)
                 q = torch.randn(total, 8, 256).bfloat16()

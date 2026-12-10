@@ -48,13 +48,25 @@ def _pad_rows(
     x: torch.Tensor, bounds: torch.Tensor, max_length: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack variable sequences as BSH without copying their lengths to the host."""
+    indices, valid = _padding_indices(bounds, max_length, x.shape[0])
+    return _gather_bsh(x, indices, valid), indices, valid
+
+
+def _padding_indices(bounds: torch.Tensor, max_length: int, tokens: int):
     lengths = bounds[1:] - bounds[:-1]
-    positions = torch.arange(max_length, device=x.device)
+    positions = torch.arange(max_length, device=bounds.device)
     valid = positions[None, :] < lengths[:, None]
     indices = bounds[:-1, None].long() + positions[None, :]
-    indices = indices.clamp(max=max(x.shape[0] - 1, 0))
+    return indices.clamp(max=tokens - 1), valid
+
+
+def _gather_bsh(x, indices, valid):
     padded = torch.where(valid[:, :, None, None], x[indices], 0)
-    return padded.flatten(2), indices, valid
+    return padded.flatten(2)
+
+
+def _dense_bsh(x: torch.Tensor, batch: int, length: int) -> torch.Tensor:
+    return x.reshape(batch, length, -1).contiguous()
 
 
 def _unpad_rows(
@@ -112,9 +124,19 @@ def mha_prefill(
     if q.shape[-1] == 256:
         if not q.shape[0]:
             return torch.empty_like(q)
-        padded_q, indices, valid = _pad_rows(q, cu_seqlens, max_seqlen)
-        padded_k, _, _ = _pad_rows(k, cu_seqlens, max_seqlen)
-        padded_v, _, _ = _pad_rows(v, cu_seqlens, max_seqlen)
+        batch = cu_seqlens.numel() - 1
+        # Packed inputs contain exactly the live rows. If they fill the
+        # rectangle, no sequence can be shorter than max_seqlen.
+        dense = q.shape[0] == batch * max_seqlen
+        if dense:
+            padded_q, padded_k, padded_v = (
+                _dense_bsh(x, batch, max_seqlen) for x in (q, k, v)
+            )
+        else:
+            indices, valid = _padding_indices(cu_seqlens, max_seqlen, q.shape[0])
+            padded_q, padded_k, padded_v = (
+                _gather_bsh(x, indices, valid) for x in (q, k, v)
+            )
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         output, _ = torch_npu.npu_fused_infer_attention_score(
             padded_q,
@@ -129,7 +151,7 @@ def mha_prefill(
             input_layout="BSH",
             sparse_mode=2 if max_seqlen > 1 else 0,
         )
-        return _unpad_rows(output, indices, valid, q)
+        return output.reshape_as(q) if dense else _unpad_rows(output, indices, valid, q)
     output, _ = torch_npu.npu_fused_infer_attention_score(
         q,
         k,
