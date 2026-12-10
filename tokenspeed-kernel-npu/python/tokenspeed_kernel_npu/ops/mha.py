@@ -203,7 +203,12 @@ def mha_extend_with_kvcache(
     if q.shape[-1] == 256:
         if not q.shape[0]:
             return torch.empty_like(q)
-        padded_q, indices, valid = _pad_rows(q, cu_seqlens_q, max_seqlen_q)
+        batch = cu_seqlens_q.numel() - 1
+        dense = q.shape[0] == batch * max_seqlen_q
+        if dense:
+            padded_q = _dense_bsh(q, batch, max_seqlen_q)
+        else:
+            padded_q, indices, valid = _pad_rows(q, cu_seqlens_q, max_seqlen_q)
         output, _ = torch_npu.npu_fused_infer_attention_score(
             padded_q,
             k_cache.flatten(2),
@@ -221,7 +226,7 @@ def mha_extend_with_kvcache(
             sparse_mode=3 if is_causal and max_seqlen_q > 1 else 0,
             block_size=k_cache.shape[1],
         )
-        return _unpad_rows(output, indices, valid, q)
+        return output.reshape_as(q) if dense else _unpad_rows(output, indices, valid, q)
 
     output, _ = torch_npu.npu_fused_infer_attention_score(
         q,

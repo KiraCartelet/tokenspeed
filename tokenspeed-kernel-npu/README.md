@@ -58,6 +58,8 @@ measure of prefill performance.
 
 For head-dimension-256 MHA prefill, equal-length packed requests
 reshape directly to BSH; ragged Q/K/V share the same device padding indices.
+Paged extend can also bypass packing for equal-length query chunks, regardless
+of the prefix lengths or physical KV page order.
 
 ## Qwen3.5 MLP
 
