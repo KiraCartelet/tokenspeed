@@ -38,7 +38,9 @@ limits, and a request example, see the
 The prefill kernel scans tokens in order on the NPU. Each Triton program
 owns independent value rows of one sequence and value head. It keeps its
 recurrent state in FP32 across tokens and writes a separate final state
-only when requested. Packed sequence bounds stay on device. This needs no
+only when requested. For the 4B TP2 head geometry, a tile covers 64 value
+rows, sharing the same Q/K and gate loads without changing reduction order.
+Packed sequence bounds stay on device. This needs no
 `aclnnChunkGatedDeltaRule` and does not change decode or checkpoint placement.
 
 Before timing it, use one visible chip and run

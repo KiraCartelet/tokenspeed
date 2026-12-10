@@ -165,6 +165,25 @@ class HomeworkValidation(unittest.TestCase):
         )
         check(out[0], expected, "resumed_turn", atol=0.002, rtol=0.01)
         check(final[0], state, "resumed_turn_state", atol=0.0001, rtol=0.001)
+        # A checkpoint boundary need not coincide with a tile or chunk size.
+        checkpoint = initial[None].npu()
+        parts = []
+        for lo, hi in ((0, 129), (129, n)):
+            part, checkpoint = gdn_prefill(
+                qq[:, lo:hi],
+                kk[:, lo:hi],
+                vv[:, lo:hi],
+                g[None, lo:hi].npu(),
+                beta[None, lo:hi].npu(),
+                initial_state=checkpoint,
+                cu_seqlens=torch.tensor([0, hi - lo], dtype=torch.int32, device="npu"),
+                scale=None,
+                qk_l2norm=True,
+                output_final_state=True,
+            )
+            parts.append(part)
+        torch.testing.assert_close(torch.cat(parts, 1), out, atol=0, rtol=0)
+        torch.testing.assert_close(checkpoint, final, atol=0, rtol=0)
 
     def test_gdn_decode_multistep_and_slots(self):
         pool = (torch.randn(4, 16, 128, 128) * 0.01).npu()
