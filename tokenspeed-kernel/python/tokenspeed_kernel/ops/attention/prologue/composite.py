@@ -147,6 +147,38 @@ def composite_gqa_prologue(
     enable_pdl: bool,
 ) -> GQAPrologueOutput:
     q = q.flatten(1)
+    if (
+        q.device.type == "npu"
+        and norm is not None
+        and rotary is not None
+        and rotary.style is RopeStyle.NEOX
+        and rotary.rotary_dim == 64
+        and norm.q_weight.numel() == cache.k_cache.shape[-1] == 256
+        and q.shape[0] <= 32
+    ):
+        from tokenspeed_kernel_npu.ops.layernorm import can_pair_heads, paired_head_norm
+
+        if can_pair_heads(q, k, norm.q_weight, norm.k_weight):
+            positions, table = _rope_table(rotary)
+            if (
+                table.is_contiguous()
+                and positions.is_contiguous()
+                and positions.numel() == q.shape[0]
+                and positions.dtype in (torch.int32, torch.int64)
+                and table.dtype in (torch.float32, torch.bfloat16)
+            ):
+                q, k = paired_head_norm(
+                    q,
+                    k,
+                    norm.q_weight,
+                    norm.k_weight,
+                    norm.eps,
+                    norm.weight_offset,
+                    positions=positions,
+                    table=table,
+                )
+                norm = rotary = None
+
     if norm is not None:
         q, k = qk_rmsnorm(
             q,
@@ -158,14 +190,28 @@ def composite_gqa_prologue(
         )
     if rotary is not None:
         positions, table = _rope_table(rotary)
-        q, k = apply_rope(
-            positions,
-            q,
-            k,
-            cache.k_cache.shape[-1],
-            table,
-            is_neox=rotary.style is RopeStyle.NEOX,
-        )
+        if q.device.type == "npu" and norm is not None and q.numel() and k.numel():
+            # Normalized Q/K are private intermediates. Consume the native outputs
+            # directly; the public in-place RoPE operator keeps its writeback contract.
+            from tokenspeed_kernel_npu.ops.rotary_embedding import rotated_qk
+
+            q, k = rotated_qk(
+                positions=positions.flatten(),
+                q=q,
+                k=k,
+                head_size=cache.k_cache.shape[-1],
+                cos_sin_cache=table,
+                is_neox=rotary.style is RopeStyle.NEOX,
+            )
+        else:
+            q, k = apply_rope(
+                positions,
+                q,
+                k,
+                cache.k_cache.shape[-1],
+                table,
+                is_neox=rotary.style is RopeStyle.NEOX,
+            )
     _write_kv(cache, k, v, enable_pdl)
     return GQAPrologueOutput(
         q=q, k=k if return_kv else None, v=v if return_kv else None

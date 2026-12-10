@@ -26,6 +26,27 @@ import torch
 import torch_npu
 
 
+def rotated_qk(
+    *,
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the native rotary outputs without copying into the input tensors."""
+    return torch_npu.npu_mrope(
+        positions,
+        q,
+        k,
+        cos_sin_cache.to(q.dtype),
+        head_size,
+        mrope_section=[0, 0, 0],
+        rotary_mode="half" if is_neox else "interleave",
+    )
+
+
 def apply_rope(
     *,
     positions: torch.Tensor,
@@ -38,14 +59,13 @@ def apply_rope(
     k_rope_out: torch.Tensor | None = None,
 ) -> None:
     """Apply RoPE to Q and K, writing into outputs or the inputs in place."""
-    q_out, k_out = torch_npu.npu_mrope(
-        positions,
-        q,
-        k,
-        cos_sin_cache.to(q.dtype),
-        head_size,
-        mrope_section=[0, 0, 0],
-        rotary_mode="half" if is_neox else "interleave",
+    q_out, k_out = rotated_qk(
+        positions=positions,
+        q=q,
+        k=k,
+        head_size=head_size,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=is_neox,
     )
     (q if q_rope_out is None else q_rope_out).copy_(q_out)
     (k if k_rope_out is None else k_rope_out).copy_(k_out)
