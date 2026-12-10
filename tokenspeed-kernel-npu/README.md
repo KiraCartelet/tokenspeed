@@ -68,6 +68,9 @@ of the prefix lengths or physical KV page order.
 The dense BF16 MLP uses the native `npu_swiglu` for unclamped activations;
 clamped activations keep the FP32 gate and up computation.
 
+Greedy decode writes the row argmax into the sampler's existing token buffer;
+this does not change logits gathering, token broadcasts or tie handling.
+
 ## Qwen3.5 GDN decode
 
 Single-token decode fuses Q/K normalization, gate preparation and the recurrent

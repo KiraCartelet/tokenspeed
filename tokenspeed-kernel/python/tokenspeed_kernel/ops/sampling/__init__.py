@@ -55,6 +55,8 @@ def _argmax_torch_fallback(
 ) -> _torch.Tensor:
     if out is not None:
         _validate_argmax_out(logits, out)
+        if logits.device.type == "npu" and out.is_contiguous() and logits.ndim == 2:
+            return _torch.argmax(logits, dim=-1, out=out)
     result = _torch.argmax(logits, dim=-1)
     if out is not None:
         out.copy_(result)

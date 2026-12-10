@@ -26,6 +26,7 @@ import unittest
 
 import torch
 import torch_npu
+from tokenspeed_kernel.ops.sampling import argmax
 from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
 from tokenspeed_kernel_npu.ops.mha import mha_decode_with_kvcache, mha_prefill
 
@@ -70,6 +71,23 @@ def reference(q, k, v, g, beta, initial):
 
 
 class HomeworkValidation(unittest.TestCase):
+    def test_greedy_output_buffer(self):
+        # Match the original backend's argmax (including ties and NaNs).
+        for dtype in (torch.bfloat16, torch.float32):
+            logits = torch.randn(8, 248320, device="npu", dtype=dtype)
+            logits[:, 101] = logits[:, 502] = float("inf")
+            logits[1, 33] = float("nan")
+            expected = logits.argmax(dim=-1)
+            for out_dtype in (torch.int32, torch.int64):
+                buf = torch.full((10,), -9, dtype=out_dtype, device="npu")
+                result = argmax(logits, out=buf[1:-1])
+                self.assertEqual(result.data_ptr(), buf[1:].data_ptr())
+                torch.testing.assert_close(
+                    result, expected.to(out_dtype), atol=0, rtol=0
+                )
+                self.assertEqual(buf[0].item(), -9)
+                self.assertEqual(buf[-1].item(), -9)
+
     def test_bf16_swiglu(self):
         for rows in (0, 1, 8, 660, 2048):
             x = torch.randn(rows, 9216, device="npu", dtype=torch.bfloat16)
