@@ -29,6 +29,8 @@ import torch_npu
 from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
 from tokenspeed_kernel_npu.ops.mha import mha_decode_with_kvcache, mha_prefill
 
+from tokenspeed.runtime.layers.activation import SiluAndMul
+
 
 def check(actual, expected, label, *, atol, rtol):
     actual = actual.detach().cpu().float()
@@ -68,6 +70,19 @@ def reference(q, k, v, g, beta, initial):
 
 
 class HomeworkValidation(unittest.TestCase):
+    def test_bf16_swiglu(self):
+        for rows in (0, 1, 8, 660, 2048):
+            x = torch.randn(rows, 9216, device="npu", dtype=torch.bfloat16)
+            gate, up = x.float().chunk(2, dim=-1)
+            expected = (torch.nn.functional.silu(gate) * up).bfloat16()
+            torch.testing.assert_close(SiluAndMul()(x), expected, atol=0, rtol=0)
+        x = x[:8]
+        gate, up = x.float().chunk(2, dim=-1)
+        expected = (
+            torch.nn.functional.silu(gate.clamp_max(2)) * up.clamp(-2, 2)
+        ).bfloat16()
+        torch.testing.assert_close(SiluAndMul(2)(x), expected, atol=0, rtol=0)
+
     def setUp(self):
         torch.manual_seed(42)
         self.assertEqual(torch.npu.device_count(), 1)

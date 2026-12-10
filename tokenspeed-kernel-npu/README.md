@@ -54,6 +54,11 @@ comparing first-turn and resumed-turn TTFT in `turns.csv` at each concurrency.
 Measure steady-state separately from JIT warmup. Decode TPOT alone is not a
 measure of prefill performance.
 
+## Qwen3.5 MLP
+
+The dense BF16 MLP uses the native `npu_swiglu` for unclamped activations;
+clamped activations keep the FP32 gate and up computation.
+
 ## Qwen3.5 GDN decode
 
 Single-token decode fuses Q/K normalization, gate preparation and the recurrent
