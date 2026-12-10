@@ -59,6 +59,10 @@ attention layers, so capacity is smaller than the token count suggests:
 
 ## Run
 
+The benchmark starts its own server on port 8000. If that port is in use,
+set `QWEN_PORT` to a free port for the launcher; the readiness probe and
+EvalScope client use the same port.
+
 Activate the TokenSpeed NPU environment and pick two free chips of one card
 (the host is shared; check `npu-smi info` first):
 
