@@ -248,6 +248,7 @@ class GemmaRMSNorm(torch.nn.Module):
         self.variance_epsilon = eps
         self.register_buffer("gemma_weight", self.weight.data + 1.0, persistent=False)
         # (Chen-0210) Gemma weight = standard_weight + 1. Precompute once.
+        self._npu_scale_key = None
         self.weight.weight_loader = self._weight_loader
         self._nvfp4_copy_supported = nvfp4_copy_supported(hidden_size)
 
@@ -258,6 +259,23 @@ class GemmaRMSNorm(torch.nn.Module):
             )
         param.data.copy_(loaded_weight)
         self.gemma_weight = param.data + 1.0
+
+    def _npu_scale(self) -> torch.Tensor:
+        weight = self.weight
+        if not torch.is_inference_mode_enabled() or weight.is_inference():
+            # Inference tensors have no version counter to invalidate a cached scale.
+            return weight + 1.0
+        key = (
+            id(weight),
+            weight.data_ptr(),
+            weight._version,
+            weight.dtype,
+            weight.device,
+        )
+        if key != self._npu_scale_key:
+            self.gemma_weight = weight + 1.0
+            self._npu_scale_key = key
+        return self.gemma_weight
 
     def forward(
         self,
@@ -273,7 +291,7 @@ class GemmaRMSNorm(torch.nn.Module):
         if _is_npu:
             return rmsnorm(
                 x,
-                self.weight + 1.0,
+                self._npu_scale(),
                 self.variance_epsilon,
                 residual=residual,
             )

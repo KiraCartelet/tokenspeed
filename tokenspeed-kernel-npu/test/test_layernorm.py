@@ -62,3 +62,56 @@ def test_add_rmsnorm_updates_residual(dtype: torch.dtype) -> None:
     assert residual_out is residual
     torch.testing.assert_close(residual, expected_residual, atol=0, rtol=0)
     torch.testing.assert_close(result, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("rows", [1, 8, 33])
+@pytest.mark.parametrize("offset", [0.0, 1.0])
+def test_paired_norm_preserves_eager_rounding(rows, offset):
+    from tokenspeed_kernel_npu.ops.layernorm import qk_rmsnorm
+
+    torch.manual_seed(42)
+    packed = torch.randn(rows, 12 * 256).to("npu", torch.bfloat16)
+    q, k, _ = packed.split([8 * 256, 2 * 256, 2 * 256], dim=1)
+    qw, kw = torch.randn(2, 256).to("npu", torch.bfloat16)
+
+    def reference(x, w):
+        heads = x.reshape(rows, -1, 256)
+        scale = torch.rsqrt(heads.float().square().mean(-1, keepdim=True) + 1e-6)
+        return (
+            heads * scale.to(x.dtype) * (w.float() + offset).to(w.dtype)
+        ).reshape_as(x)
+
+    result = qk_rmsnorm(q, k, qw, kw, 1e-6, weight_offset=offset)
+    for value, expected in zip(result, (reference(q, qw), reference(k, kw))):
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
+
+
+def test_paired_norm_partial_rope():
+    from tokenspeed_kernel_npu.ops.layernorm import paired_head_norm, qk_rmsnorm
+    from tokenspeed_kernel_npu.ops.rotary_embedding import rotated_qk
+
+    torch.manual_seed(42)
+    q, k = torch.randn(8, 2560).to("npu", torch.bfloat16).split([2048, 512], dim=1)
+    qw, kw = torch.randn(2, 256).to("npu", torch.bfloat16)
+    table = torch.randn(37, 64).npu()
+    positions = torch.tensor([1, 7, 4, 5, 19, 1, 31, 3], device="npu")
+    x, y = qk_rmsnorm(q, k, qw, kw, 1e-6, weight_offset=1.0)
+    expected = rotated_qk(
+        positions=positions,
+        q=x,
+        k=y,
+        head_size=256,
+        cos_sin_cache=table,
+    )
+    result = paired_head_norm(
+        q,
+        k,
+        qw,
+        kw,
+        1e-6,
+        1.0,
+        positions=positions,
+        table=table,
+    )
+    for value, reference in zip(result, expected):
+        torch.testing.assert_close(value, reference, atol=0, rtol=0)
