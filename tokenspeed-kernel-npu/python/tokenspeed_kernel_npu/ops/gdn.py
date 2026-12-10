@@ -160,6 +160,7 @@ def _copy_decode_state(
     H: tl.constexpr,
     V: tl.constexpr,
     K: tl.constexpr,
+    DENSE_ROWS: tl.constexpr,
     GATHER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -167,9 +168,15 @@ def _copy_decode_state(
     offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     read = tl.load(Reads + row).to(tl.int64)
     page = read if GATHER else tl.load(Writes + row).to(tl.int64)
-    pool_offsets = (
-        page * s0 + offsets // (V * K) * s1 + offsets // K % V * s2 + offsets % K * s3
-    )
+    if DENSE_ROWS:
+        pool_offsets = page * s0 + offsets
+    else:
+        pool_offsets = (
+            page * s0
+            + offsets // (V * K) * s1
+            + offsets // K % V * s2
+            + offsets % K * s3
+        )
     scratch_offsets = row * (H * V * K) + offsets
     valid = (offsets < H * V * K) & (read >= 0) & (page >= 0)
     if GATHER:
@@ -222,7 +229,10 @@ def gdn_decode(
     scratch = torch.empty(
         (batch, value_heads, value_width, width), dtype=torch.bfloat16, device=q.device
     )
-    grid = (batch, triton.cdiv(value_heads * value_width * width, 1024))
+    # The page stride may include padding even when rows within a page are dense.
+    dense_rows = initial_state.stride()[1:] == (value_width * width, width, 1)
+    block = 4096 if dense_rows else 1024
+    grid = (batch, triton.cdiv(value_heads * value_width * width, block))
     _copy_decode_state[grid](
         initial_state,
         scratch,
@@ -232,8 +242,9 @@ def gdn_decode(
         value_heads,
         value_width,
         width,
+        dense_rows,
         True,
-        1024,
+        block,
     )
     query, key = q[:, 0].float(), k[:, 0].float()
     if use_qk_l2norm:
@@ -265,7 +276,8 @@ def gdn_decode(
         value_heads,
         value_width,
         width,
+        dense_rows,
         False,
-        1024,
+        block,
     )
     return out.masked_fill((initial_state_indices < 0)[:, None, None], 0).unsqueeze(1)
