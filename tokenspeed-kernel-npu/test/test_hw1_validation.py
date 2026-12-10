@@ -26,6 +26,7 @@ import unittest
 
 import torch
 import torch_npu
+from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
 from tokenspeed_kernel.ops.sampling import argmax
 from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
 from tokenspeed_kernel_npu.ops.mha import mha_decode_with_kvcache, mha_prefill
@@ -71,6 +72,17 @@ def reference(q, k, v, g, beta, initial):
 
 
 class HomeworkValidation(unittest.TestCase):
+    def test_vocab_shard_embedding(self):
+        ids = torch.tensor([[-1, 100, 103, 104], [303, 301, 300, 10000]], device="npu")
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            # Local rows 4:6 are padding, not part of the added vocabulary.
+            weight = torch.randn(10, 2568, device="npu", dtype=dtype)[:, :2560]
+            val = vocab_shard_embedding(weight, ids, (100, 104), 2, (300, 303))
+            expected = torch.zeros_like(val)
+            expected[0, 1:3] = weight[[0, 3]]
+            expected[1, 1:3] = weight[[7, 6]]
+            torch.testing.assert_close(val, expected, atol=0, rtol=0)
+
     def test_greedy_output_buffer(self):
         # Match the original backend's argmax (including ties and NaNs).
         for dtype in (torch.bfloat16, torch.float32):

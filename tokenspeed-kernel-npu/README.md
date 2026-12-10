@@ -70,6 +70,9 @@ clamped activations keep the FP32 gate and up computation.
 
 Greedy decode writes the row argmax into the sampler's existing token buffer;
 this does not change logits gathering, token broadcasts or tie handling.
+TP embedding uses the portable masked row gather for plain floating-point
+tables; the vocabulary partition, zero contribution for remote IDs and
+subsequent collective are unchanged.
 
 ## Qwen3.5 GDN decode
 

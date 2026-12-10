@@ -509,13 +509,13 @@ def vocab_shard_embedding(
     ) > weight.shape[0]:
         raise ValueError("vocabulary shard ranges exceed the weight's rows")
     if (
-        not indices.is_cuda
+        (not indices.is_cuda and indices.device.type != "npu")
         or indices.dtype not in (torch.int32, torch.int64)
         or not indices.is_contiguous()
         or weight.device != indices.device
     ):
         raise ValueError(
-            "vocabulary shard gather requires colocated GPU tensors and contiguous IDs"
+            "vocabulary shard gather requires colocated accelerator tensors and contiguous IDs"
         )
     kernel = select_kernel(
         "embedding",
