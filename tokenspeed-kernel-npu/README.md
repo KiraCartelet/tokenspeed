@@ -54,6 +54,24 @@ comparing first-turn and resumed-turn TTFT in `turns.csv` at each concurrency.
 Measure steady-state separately from JIT warmup. Decode TPOT alone is not a
 measure of prefill performance.
 
+## Qwen3.5 GDN decode
+
+Single-token decode fuses Q/K normalization, gate preparation and the recurrent
+update on each tile of the indexed state page. The arithmetic uses FP32 with
+BF16 normalized Q/K, beta, input state and stored next state, retaining the
+previous CANN path's precision boundaries rather than promising bitwise
+equivalence. A batch of one writes directly to its destination page. Larger
+batches stage updated states before a scatter: even when two requests swap
+pages both must read the pre-step contents.
+
+On one visible chip run `python -m pytest -q -x tokenspeed-kernel-npu/test/test_hw1_validation.py -k gdn_decode`
+in the environment above. In addition to the multi-step CPU reference, this
+compares a packed TP2-shaped batch against CANN with shared reads, swapped
+pages, padding and suppressed writes. For serving A/B, keep the prefill kernel,
+weights, chips and `ample` workload fixed; compare TPOT and output tokens/s at
+each concurrency and check generated replies, failures, cache hits and TTFT.
+Exclude compilation/warmup from steady-state timing.
+
 ## Serving dependencies in a source checkout
 
 When running TokenSpeed directly from a checkout through `PYTHONPATH`, install

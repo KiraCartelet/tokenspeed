@@ -106,7 +106,7 @@ if current_platform().is_npu:
         scale: float | None,
         use_qk_l2norm: bool,
     ) -> torch.Tensor:
-        """Run native Ascend decode with gdn_decode_step's indexed state contract."""
+        """Run fused Ascend decode with gdn_decode_step's indexed state contract."""
         return gdn_decode(
             q,
             k,

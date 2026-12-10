@@ -375,6 +375,69 @@ class HomeworkValidation(unittest.TestCase):
             pool.cpu()[[0, 1, 3]], before[[0, 1, 3]], atol=0, rtol=0
         )
 
+    def test_gdn_decode_tp2_page_swap_and_padding(self):
+        # Exercise TP2's 8:16 Q:V head ratio with packed projection views.
+        batch, h, hv, d = 4, 8, 16, 128
+        packed = torch.randn(batch, 1, 2 * h + hv, d).bfloat16().npu()
+        q, k, v = packed.split([h, h, hv], dim=2)
+        a, b = torch.randn(batch, 1, 2 * hv).bfloat16().npu().chunk(2, dim=-1)
+        log_a, bias = torch.randn(2, hv).npu().unbind()
+        initial = (torch.randn(4, hv, d, d) * 0.02).npu()
+        reads = torch.tensor([1, 2, -1, 1], dtype=torch.int32, device="npu")
+        writes = torch.tensor([2, 1, 3, -1], dtype=torch.int32, device="npu")
+        # Independent oracle: run the original CANN recurrence on a dense
+        # snapshot so swapping pages cannot change another sequence's input.
+        scale = 0.125
+        for normalize in (False, True):
+            qq, kk = q[:, 0].float(), k[:, 0].float()
+            if normalize:
+                qq *= torch.rsqrt(qq.square().sum(-1, keepdim=True) + 1e-6)
+                kk *= torch.rsqrt(kk.square().sum(-1, keepdim=True) + 1e-6)
+            scratch = initial.index_select(0, reads.long().clamp_min(0)).bfloat16()
+            expected = torch_npu.npu_recurrent_gated_delta_rule(
+                qq.bfloat16().contiguous(),
+                kk.bfloat16().contiguous(),
+                v[:, 0].contiguous(),
+                scratch,
+                beta=b[:, 0].float().sigmoid().bfloat16().contiguous(),
+                scale=scale,
+                actual_seq_lengths=torch.ones_like(reads),
+                ssm_state_indices=torch.arange(batch, dtype=torch.int32, device="npu"),
+                num_accepted_tokens=None,
+                g=(
+                    -log_a.exp() * torch.nn.functional.softplus(a[:, 0].float() + bias)
+                ).contiguous(),
+                gk=None,
+            )
+            pool = initial.clone()
+            actual = gdn_decode(
+                q,
+                k,
+                v,
+                A_log=log_a,
+                a=a,
+                dt_bias=bias,
+                b=b,
+                initial_state=pool,
+                initial_state_indices=reads,
+                output_state_indices=writes,
+                scale=scale,
+                use_qk_l2norm=normalize,
+            )
+            expected[2].zero_()
+            check(
+                actual[:, 0], expected.cpu(), "page_swap_output", atol=0.006, rtol=0.02
+            )
+            check(
+                pool[1:3],
+                scratch[:2].cpu().flip(0),
+                "page_swap_state",
+                atol=0.003,
+                rtol=0.01,
+            )
+            torch.testing.assert_close(pool[[0, 3]], initial[[0, 3]], atol=0, rtol=0)
+            self.assertEqual(actual[2].count_nonzero().item(), 0)
+
     def test_gated_rmsnorm_runtime(self):
         from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
             rmsnorm_fn,

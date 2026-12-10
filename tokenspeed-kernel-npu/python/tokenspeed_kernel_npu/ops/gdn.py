@@ -18,10 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Ascend GDN prefill and native recurrent decode adapters."""
+"""Ascend GDN prefill and single-token decode kernels."""
 
 import torch
-import torch_npu
 from tokenspeed_kernel_npu._triton import tl, triton
 
 
@@ -147,8 +146,95 @@ def gdn_prefill(
     return out, final
 
 
+@triton.jit
+def _decode_step(
+    Q,
+    K,
+    V,
+    A_log,
+    Bias,
+    A,
+    B,
+    Pool,
+    Reads,
+    Writes,
+    Next,
+    Out,
+    qr: tl.constexpr,
+    qh: tl.constexpr,
+    qd: tl.constexpr,
+    kr: tl.constexpr,
+    kh_stride: tl.constexpr,
+    kd: tl.constexpr,
+    vr: tl.constexpr,
+    vhs: tl.constexpr,
+    vd: tl.constexpr,
+    ar: tl.constexpr,
+    ah: tl.constexpr,
+    br: tl.constexpr,
+    bh: tl.constexpr,
+    ps0: tl.constexpr,
+    ps1: tl.constexpr,
+    ps2: tl.constexpr,
+    ps3: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    SCALE: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    STAGE: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    vh = tl.program_id(1)
+    row = tl.program_id(2)
+    kh = vh // (HV // H)
+    cols = tl.arange(0, BK)
+    rows = tile * BV + tl.arange(0, BV)
+    live = tl.load(Reads + row).to(tl.int64)
+    valid = (rows[:, None] < DV) & (cols[None, :] < DK)
+    offsets = vh * ps1 + rows[:, None] * ps2 + cols[None, :] * ps3
+    state = tl.load(Pool + live * ps0 + offsets, valid & (live >= 0), other=0)
+    # Match the native operator's BF16 state and normalized-Q/K inputs.
+    state = state.to(tl.bfloat16).to(tl.float32)
+    q = tl.load(Q + row * qr + kh * qh + cols * qd, cols < DK, 0).to(tl.float32)
+    k = tl.load(K + row * kr + kh * kh_stride + cols * kd, cols < DK, 0).to(tl.float32)
+    if NORMALIZE:
+        q = (q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
+        k = (k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
+    v = tl.load(V + row * vr + vh * vhs + rows * vd, rows < DV, 0).to(tl.float32)
+    x = tl.load(A + row * ar + vh * ah).to(tl.float32) + tl.load(Bias + vh).to(
+        tl.float32
+    )
+    # Stable softplus, including the negative tail where 1 + exp(x) rounds to 1.
+    e = tl.exp(-tl.abs(x))
+    correction = tl.where(e < 1e-3, e * (1.0 - 0.5 * e), tl.log(1.0 + e))
+    dt = tl.maximum(x, 0.0) + correction
+    state *= tl.exp(-tl.exp(tl.load(A_log + vh).to(tl.float32)) * dt)
+    beta = (
+        tl.sigmoid(tl.load(B + row * br + vh * bh).to(tl.float32))
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
+    delta = (v - tl.sum(state * k[None, :], 1)) * beta
+    state += delta[:, None] * k[None, :]
+    y = tl.sum(state * q[None, :], 1) * SCALE
+    tl.store(Out + (row * HV + vh) * DV + rows, tl.where(live >= 0, y, 0.0), rows < DV)
+    rounded = state.to(tl.bfloat16)
+    if STAGE:
+        dense = ((row * HV + vh) * DV + rows[:, None]) * DK + cols[None, :]
+        tl.store(Next + dense, rounded, valid)
+    else:
+        dest = tl.load(Writes + row).to(tl.int64)
+        tl.store(
+            Pool + dest * ps0 + offsets, rounded, valid & (live >= 0) & (dest >= 0)
+        )
+
+
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3"])
-def _copy_decode_state(
+def _scatter_decode_state(
     Pool,
     Scratch,
     Reads,
@@ -160,24 +246,19 @@ def _copy_decode_state(
     H: tl.constexpr,
     V: tl.constexpr,
     K: tl.constexpr,
-    GATHER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     read = tl.load(Reads + row).to(tl.int64)
-    page = read if GATHER else tl.load(Writes + row).to(tl.int64)
+    page = tl.load(Writes + row).to(tl.int64)
     pool_offsets = (
         page * s0 + offsets // (V * K) * s1 + offsets // K % V * s2 + offsets % K * s3
     )
     scratch_offsets = row * (H * V * K) + offsets
     valid = (offsets < H * V * K) & (read >= 0) & (page >= 0)
-    if GATHER:
-        values = tl.load(Pool + pool_offsets, valid, other=0)
-        tl.store(Scratch + scratch_offsets, values, offsets < H * V * K)
-    else:
-        values = tl.load(Scratch + scratch_offsets, offsets < H * V * K, other=0)
-        tl.store(Pool + pool_offsets, values, valid)
+    values = tl.load(Scratch + scratch_offsets, offsets < H * V * K, other=0)
+    tl.store(Pool + pool_offsets, values, valid)
 
 
 def gdn_decode(
@@ -195,11 +276,11 @@ def gdn_decode(
     scale: float | None,
     use_qk_l2norm: bool,
 ) -> torch.Tensor:
-    """Run native single-token decode and update the selected K-last pages.
+    """Run single-token decode and update the selected K-last pages.
 
     Q/K/V are BF16 [batch, 1, heads, width]; a/b are raw gate logits.
-    State is [pages, value_heads, value_width, key_width], gathered into
-    BF16 scratch for CANN and cast back to the pool dtype on writeback.
+    State is [pages, value_heads, value_width, key_width]. Reads and writes
+    round to BF16, with FP32 arithmetic inside each step.
     Negative read rows produce zero output and never write; negative write
     rows suppress writeback. None writes to the read rows. Scale=None uses
     key_width**-0.5. Returns [batch, 1, value_heads, value_width] BF16 output.
@@ -211,7 +292,7 @@ def gdn_decode(
     if value_heads % heads or max(heads, value_heads, width, value_width) > 256:
         raise ValueError("Unsupported Ascend GDN head geometry")
     if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError("Native Ascend GDN decode requires BF16 Q/K/V")
+        raise ValueError("Ascend GDN decode requires BF16 Q/K/V")
     if initial_state.shape[1:] != (value_heads, value_width, width):
         raise ValueError("Invalid K-last state pool shape")
     if batch == 0:
@@ -219,53 +300,75 @@ def gdn_decode(
     writes = (
         initial_state_indices if output_state_indices is None else output_state_indices
     )
-    scratch = torch.empty(
-        (batch, value_heads, value_width, width), dtype=torch.bfloat16, device=q.device
+    if a.shape != (batch, 1, value_heads) or b.shape != a.shape:
+        raise ValueError("Invalid GDN decode gate shapes")
+    if A_log.shape != (value_heads,) or dt_bias.shape != A_log.shape:
+        raise ValueError("Invalid GDN decay parameter shapes")
+    if initial_state_indices.shape != (batch,) or writes.shape != (batch,):
+        raise ValueError("Expected one read and write index per decode row")
+    reads, writes = initial_state_indices.contiguous(), writes.contiguous()
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    # A write page may be another row's source. Stage the new states for a
+    # multi-row remap rather than synchronizing to inspect indices on the CPU.
+    stage = batch > 1
+    scratch = (
+        torch.empty(
+            (batch, value_heads, value_width, width), dtype=q.dtype, device=q.device
+        )
+        if stage
+        else out
     )
-    grid = (batch, triton.cdiv(value_heads * value_width * width, 1024))
-    _copy_decode_state[grid](
+    bv = 16
+    _decode_step[(triton.cdiv(value_width, bv), value_heads, batch)](
+        q,
+        k,
+        v,
+        A_log.contiguous(),
+        dt_bias.contiguous(),
+        a,
+        b,
         initial_state,
-        scratch,
-        initial_state_indices,
+        reads,
         writes,
-        *initial_state.stride(),
-        value_heads,
-        value_width,
-        width,
-        True,
-        1024,
-    )
-    query, key = q[:, 0].float(), k[:, 0].float()
-    if use_qk_l2norm:
-        query = query * torch.rsqrt(query.square().sum(-1, keepdim=True) + 1e-6)
-        key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
-    g = -A_log.float().exp() * torch.nn.functional.softplus(
-        a[:, 0].float() + dt_bias.float()
-    )
-    beta = b[:, 0].float().sigmoid().bfloat16()
-    out = torch_npu.npu_recurrent_gated_delta_rule(
-        query.bfloat16(),
-        key.bfloat16(),
-        v[:, 0].contiguous(),
         scratch,
-        beta=beta,
-        scale=width**-0.5 if scale is None else scale,
-        actual_seq_lengths=torch.ones(batch, dtype=torch.int32, device=q.device),
-        ssm_state_indices=torch.arange(batch, dtype=torch.int32, device=q.device),
-        num_accepted_tokens=None,
-        g=g.contiguous(),
-        gk=None,
-    )
-    _copy_decode_state[grid](
-        initial_state,
-        scratch,
-        initial_state_indices,
-        writes,
+        out,
+        q.stride(0),
+        q.stride(2),
+        q.stride(3),
+        k.stride(0),
+        k.stride(2),
+        k.stride(3),
+        v.stride(0),
+        v.stride(2),
+        v.stride(3),
+        a.stride(0),
+        a.stride(2),
+        b.stride(0),
+        b.stride(2),
         *initial_state.stride(),
+        heads,
         value_heads,
-        value_width,
         width,
-        False,
-        1024,
+        value_width,
+        width**-0.5 if scale is None else scale,
+        use_qk_l2norm,
+        stage,
+        triton.next_power_of_2(width),
+        bv,
+        enable_fp_fusion=False,
     )
-    return out.masked_fill((initial_state_indices < 0)[:, None, None], 0).unsqueeze(1)
+    if stage:
+        _scatter_decode_state[
+            (batch, triton.cdiv(value_heads * value_width * width, 1024))
+        ](
+            initial_state,
+            scratch,
+            reads,
+            writes,
+            *initial_state.stride(),
+            value_heads,
+            value_width,
+            width,
+            1024,
+        )
+    return out
