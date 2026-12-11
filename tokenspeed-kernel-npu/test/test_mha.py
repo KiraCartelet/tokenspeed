@@ -80,16 +80,23 @@ def test_mha_prefill() -> None:
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
-def test_mha_extend_with_paged_cache() -> None:
+@pytest.mark.parametrize(
+    "width,q_lengths", [(64, [2, 3]), (256, [3]), (256, [3, 3]), (256, [2, 3])]
+)
+def test_mha_extend_with_paged_cache(width, q_lengths) -> None:
     page_size = 128
-    q_lengths = [2, 3]
-    cache_lengths = torch.tensor([5, 70], dtype=torch.int32, device="npu")
-    cumulative_q = torch.tensor([0, 2, 5], dtype=torch.int32, device="npu")
-    cumulative_kv = torch.tensor([0, 5, 75], dtype=torch.int32, device="npu")
-    q = torch.randn(5, 4, 64, dtype=torch.bfloat16, device="npu")
-    k_cache = torch.randn(4, page_size, 2, 64, dtype=torch.bfloat16, device="npu")
+    batch = len(q_lengths)
+    cache_lengths = torch.tensor([150, 70][:batch], dtype=torch.int32, device="npu")
+    cumulative_q = torch.tensor([0, *q_lengths], device="npu").cumsum(
+        0, dtype=torch.int32
+    )
+    cumulative_kv = torch.nn.functional.pad(
+        cache_lengths.cumsum(0, dtype=torch.int32), (1, 0)
+    )
+    q = torch.randn(sum(q_lengths), 4, width, dtype=torch.bfloat16, device="npu")
+    k_cache = torch.randn(4, page_size, 2, width, dtype=torch.bfloat16, device="npu")
     v_cache = torch.randn_like(k_cache)
-    page_table = torch.tensor([[0, 0], [1, 2]], dtype=torch.int32, device="npu")
+    page_table = torch.tensor([[2, 0], [1, 3]][:batch], dtype=torch.int32, device="npu")
 
     output = mha_extend_with_kvcache(
         q,
@@ -100,7 +107,7 @@ def test_mha_extend_with_paged_cache() -> None:
         page_table,
         cache_lengths,
         max(q_lengths),
-        128,
+        150,
         is_causal=True,
     )
     expected = []

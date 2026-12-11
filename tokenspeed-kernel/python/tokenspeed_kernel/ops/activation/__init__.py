@@ -45,6 +45,14 @@ def silu_and_mul(
 
     """
     if (
+        x.device.type == "npu"
+        and limit is None
+        and out is None
+        and x.dtype == torch.bfloat16
+        and x.numel()
+    ):
+        return torch.ops.npu.npu_swiglu(x, -1)
+    if (
         limit is not None
         or current_platform().is_amd
         or flashinfer_silu_and_mul is error_fn

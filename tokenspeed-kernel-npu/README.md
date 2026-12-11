@@ -38,7 +38,9 @@ limits, and a request example, see the
 The prefill kernel scans tokens in order on the NPU. Each Triton program
 owns independent value rows of one sequence and value head. It keeps its
 recurrent state in FP32 across tokens and writes a separate final state
-only when requested. Packed sequence bounds stay on device. This needs no
+only when requested. For the 4B TP2 head geometry, a tile covers 64 value
+rows, sharing the same Q/K and gate loads without changing reduction order.
+Packed sequence bounds stay on device. This needs no
 `aclnnChunkGatedDeltaRule` and does not change decode or checkpoint placement.
 
 Before timing it, use one visible chip and run
@@ -53,6 +55,24 @@ request success, actual token counts, generated tokens and cache hits before
 comparing first-turn and resumed-turn TTFT in `turns.csv` at each concurrency.
 Measure steady-state separately from JIT warmup. Decode TPOT alone is not a
 measure of prefill performance.
+
+## Qwen3.5 full attention
+
+For head-dimension-256 MHA prefill, equal-length packed requests
+reshape directly to BSH; ragged Q/K/V share the same device padding indices.
+Paged extend can also bypass packing for equal-length query chunks, regardless
+of the prefix lengths or physical KV page order.
+
+## Qwen3.5 MLP
+
+The dense BF16 MLP uses the native `npu_swiglu` for unclamped activations;
+clamped activations keep the FP32 gate and up computation.
+
+Greedy decode writes the row argmax into the sampler's existing token buffer;
+this does not change logits gathering, token broadcasts or tie handling.
+TP embedding uses the portable masked row gather for plain floating-point
+tables; the vocabulary partition, zero contribution for remote IDs and
+subsequent collective are unchanged.
 
 ## Qwen3.5 GDN decode
 

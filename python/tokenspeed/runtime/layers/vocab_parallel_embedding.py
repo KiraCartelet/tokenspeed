@@ -525,10 +525,11 @@ class VocabParallelEmbedding(torch.nn.Module):
         ``self.weight``.
         """
         return (
-            input_.is_cuda
+            (input_.is_cuda or input_.device.type == "npu")
             and type(self.quant_method) is UnquantizedEmbeddingMethod
-            and self.weight.dtype not in _FLOAT8_DTYPES
-            and self.weight.is_cuda
+            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and self.weight.device == input_.device
+            and self.weight.stride(1) == 1
         )
 
     def forward(

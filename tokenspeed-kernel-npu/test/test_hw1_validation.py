@@ -26,8 +26,12 @@ import unittest
 
 import torch
 import torch_npu
+from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
+from tokenspeed_kernel.ops.sampling import argmax
 from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
 from tokenspeed_kernel_npu.ops.mha import mha_decode_with_kvcache, mha_prefill
+
+from tokenspeed.runtime.layers.activation import SiluAndMul
 
 
 def check(actual, expected, label, *, atol, rtol):
@@ -68,6 +72,47 @@ def reference(q, k, v, g, beta, initial):
 
 
 class HomeworkValidation(unittest.TestCase):
+    def test_vocab_shard_embedding(self):
+        ids = torch.tensor([[-1, 100, 103, 104], [303, 301, 300, 10000]], device="npu")
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            # Local rows 4:6 are padding, not part of the added vocabulary.
+            weight = torch.randn(10, 2568, device="npu", dtype=dtype)[:, :2560]
+            val = vocab_shard_embedding(weight, ids, (100, 104), 2, (300, 303))
+            expected = torch.zeros_like(val)
+            expected[0, 1:3] = weight[[0, 3]]
+            expected[1, 1:3] = weight[[7, 6]]
+            torch.testing.assert_close(val, expected, atol=0, rtol=0)
+
+    def test_greedy_output_buffer(self):
+        # Match the original backend's argmax (including ties and NaNs).
+        for dtype in (torch.bfloat16, torch.float32):
+            logits = torch.randn(8, 248320, device="npu", dtype=dtype)
+            logits[:, 101] = logits[:, 502] = float("inf")
+            logits[1, 33] = float("nan")
+            expected = logits.argmax(dim=-1)
+            for out_dtype in (torch.int32, torch.int64):
+                buf = torch.full((10,), -9, dtype=out_dtype, device="npu")
+                result = argmax(logits, out=buf[1:-1])
+                self.assertEqual(result.data_ptr(), buf[1:].data_ptr())
+                torch.testing.assert_close(
+                    result, expected.to(out_dtype), atol=0, rtol=0
+                )
+                self.assertEqual(buf[0].item(), -9)
+                self.assertEqual(buf[-1].item(), -9)
+
+    def test_bf16_swiglu(self):
+        for rows in (0, 1, 8, 660, 2048):
+            x = torch.randn(rows, 9216, device="npu", dtype=torch.bfloat16)
+            gate, up = x.float().chunk(2, dim=-1)
+            expected = (torch.nn.functional.silu(gate) * up).bfloat16()
+            torch.testing.assert_close(SiluAndMul()(x), expected, atol=0, rtol=0)
+        x = x[:8]
+        gate, up = x.float().chunk(2, dim=-1)
+        expected = (
+            torch.nn.functional.silu(gate.clamp_max(2)) * up.clamp(-2, 2)
+        ).bfloat16()
+        torch.testing.assert_close(SiluAndMul(2)(x), expected, atol=0, rtol=0)
+
     def setUp(self):
         torch.manual_seed(42)
         self.assertEqual(torch.npu.device_count(), 1)
@@ -150,6 +195,25 @@ class HomeworkValidation(unittest.TestCase):
         )
         check(out[0], expected, "resumed_turn", atol=0.002, rtol=0.01)
         check(final[0], state, "resumed_turn_state", atol=0.0001, rtol=0.001)
+        # A checkpoint boundary need not coincide with a tile or chunk size.
+        checkpoint = initial[None].npu()
+        parts = []
+        for lo, hi in ((0, 129), (129, n)):
+            part, checkpoint = gdn_prefill(
+                qq[:, lo:hi],
+                kk[:, lo:hi],
+                vv[:, lo:hi],
+                g[None, lo:hi].npu(),
+                beta[None, lo:hi].npu(),
+                initial_state=checkpoint,
+                cu_seqlens=torch.tensor([0, hi - lo], dtype=torch.int32, device="npu"),
+                scale=None,
+                qk_l2norm=True,
+                output_final_state=True,
+            )
+            parts.append(part)
+        torch.testing.assert_close(torch.cat(parts, 1), out, atol=0, rtol=0)
+        torch.testing.assert_close(checkpoint, final, atol=0, rtol=0)
 
     def test_gdn_decode_multistep_and_slots(self):
         pool = (torch.randn(4, 16, 128, 128) * 0.01).npu()
@@ -203,7 +267,7 @@ class HomeworkValidation(unittest.TestCase):
         torch.testing.assert_close(pool.cpu(), before, atol=0, rtol=0)
 
     def test_mha_256_varlen(self):
-        for lengths in ([1], [3, 5], [127, 129]):
+        for lengths in ([1], [33], [33, 33], [3, 5], [127, 129]):
             with self.subTest(lengths=lengths):
                 total = sum(lengths)
                 q = torch.randn(total, 8, 256).bfloat16()

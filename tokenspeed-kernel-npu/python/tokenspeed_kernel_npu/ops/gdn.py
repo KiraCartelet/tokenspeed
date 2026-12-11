@@ -119,9 +119,9 @@ def gdn_prefill(
         if output_final_state
         else None
     )
-    # A tile writes a full 32-byte BF16 output segment. At TP2 this leaves
-    # 128 independent tiles for one conversation, with 8 KiB of state each.
-    bv = 16
+    # For the 4B TP2 geometry, reuse each Q/K and gate load across 64
+    # value rows. Keep the smaller working set for other head geometries.
+    bv = 64 if (heads, value_heads, key_dim, value_dim) == (8, 16, 128, 128) else 16
     _prefill_scan[(triton.cdiv(value_dim, bv), value_heads, sequences)](
         q.contiguous(),
         k.contiguous(),
