@@ -105,3 +105,47 @@ warmup and benchmark logs, EvalScope JSON/SQLite artifacts, `summary.csv` and
 
 `turns.csv` breaks TTFT down by turn index (1 + assistant replies in the
 history) with the mean prompt length, showing how latency grows with context.
+
+## TP communication profile
+
+`tokenspeed/profile_tp.sh TP` measures how much of a forward TP=2 spends on
+collectives, to decide between TP=2 and two TP=1 replicas. It runs an
+in-process engine with the server settings above (stop the benchmark server
+first) and captures, with torch_npu's profiler at Level1:
+
+| Scenario | Forwards captured |
+| --- | --- |
+| `prefill_append` | 1: ~680 new tokens on a cached ~4.6K-token prefix (a turn-3 prefill) |
+| `decode_bs1` | 8 decode steps, 1 conversation of ~4.6K tokens |
+| `decode_bs4` | 8 decode steps, 4 conversations of ~4.6K tokens |
+
+Every shape is warmed on other conversations first. Each captured forward is
+synchronized and recorded as one profiler step, so host and device work do not
+overlap across steps; the numbers are an accounting, not latency measurements.
+`profile_tp.py --include-cold-prefill` adds one full 2,048-token chunk (a large
+trace on the current per-token GDN prefill).
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 2
+export ASCEND_RT_VISIBLE_DEVICES=0      # TP=1 reference on one chip
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 1
+```
+
+Traces go to `tokenspeed/outputs/tp_profile_tp<TP>_<UTC time>/`, unparsed;
+`summarize_tp_profile.py` parses them once and writes `summary.json` and
+`summary.md` there (rerun it on the directory to re-report). Per scenario and
+rank it reports:
+
+| Field | Meaning |
+| --- | --- |
+| device step, compute, comm, overlap, free | Ascend step trace; free is device idle waiting for the host |
+| exposed comm (share) | Communication not hidden by compute, waiting included, over the device step |
+| collectives/forward | HCCL calls and payload counted at the comm backend |
+| transfer | Per collective, the shorter of the two ranks' kernel times, summed per step |
+| peer wait | Each rank's collective time beyond that transfer: waiting for a late peer |
+| skew | Rank 1's collective start minus rank 0's; positive means rank 1 is late |
+
+The decode verdict flags TP=2 when exposed communication including waiting
+exceeds 20% of the device step. Compare the TP=1 run's device step and free time
+to see what a replica would cost per step without collectives.

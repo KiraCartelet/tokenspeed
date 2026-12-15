@@ -47,6 +47,7 @@ for COMMAND in curl setsid; do
         exit 1
     fi
 done
+QWEN_EXPECTED_CHIPS=2
 source "${SCRIPT_DIR}/npu_env.sh"
 python3 -c "import torch_npu" || {
     echo "Activate the TokenSpeed NPU Python environment first" >&2

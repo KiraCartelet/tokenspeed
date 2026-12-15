@@ -21,54 +21,13 @@
 
 
 # Usage: attn_tp2.sh MAX_TOTAL_TOKENS [extra server flags...]
-# Serves Qwen3.5-4B on two Ascend chips with the eager BF16 path validated by
-# examples/homework1-4. ASCEND_RT_VISIBLE_DEVICES must name exactly two chips.
+# One TP=2 engine on the two chips of ASCEND_RT_VISIBLE_DEVICES, on QWEN_PORT.
 set -euo pipefail
 
 if (( $# < 1 )); then
     echo "Usage: bash $0 MAX_TOTAL_TOKENS [extra server flags...]" >&2
     exit 2
 fi
-MAX_TOTAL_TOKENS=$1
-shift
-
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CONFIG_DIR}/../model_config.sh"
-source "${CONFIG_DIR}/../npu_env.sh"
-
-# A long prefill step (~30 s for a 2,048-token chunk) emits nothing, and the
-# gateway's deep health probe (5 s by default) then marks the only worker
-# unhealthy and rejects requests. Both sides must wait longer than a step.
-export TOKENSPEED_HEALTH_CHECK_TIMEOUT=300
-
-exec python3 -m tokenspeed.cli serve \
-    --model "$QWEN_MODEL_ID" \
-    --revision "$QWEN_MODEL_REVISION" \
-    --tokenizer "$QWEN_TOKENIZER_PATH" \
-    --tokenizer-path "$QWEN_TOKENIZER_PATH" \
-    --language-model-only \
-    --device npu \
-    --dtype bfloat16 \
-    --kv-cache-dtype auto \
-    --world-size 2 \
-    --nprocs-per-node 2 \
-    --attn-tp-size 2 \
-    --dense-tp-size 2 \
-    --attention-backend mha \
-    --sampling-backend greedy \
-    --disable-prefill-graph \
-    --disable-pdl \
-    --enforce-eager \
-    --disable-autotune \
-    --max-model-len "$QWEN_MAX_MODEL_LEN" \
-    --max-num-seqs 8 \
-    --max-total-tokens "$MAX_TOTAL_TOKENS" \
-    --chunked-prefill-size 2048 \
-    --prefix-granularity 128 \
-    --enable-prefix-caching \
-    --disable-kvstore \
-    --seed 42 \
-    --health-check-timeout-secs 300 \
-    --host 127.0.0.1 \
-    --port "$QWEN_PORT" \
-    "$@"
+exec bash "${CONFIG_DIR}/serve_engine.sh" 2 "$1" "$QWEN_PORT" "${@:2}"

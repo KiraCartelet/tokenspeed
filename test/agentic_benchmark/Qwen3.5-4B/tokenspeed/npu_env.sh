@@ -20,14 +20,15 @@
 # SOFTWARE.
 
 
-# Ascend environment shared by the server launcher. Source, don't execute.
+# Ascend environment shared by the launchers. Source, don't execute; set
+# QWEN_EXPECTED_CHIPS to the number of chips the caller runs on first.
 if [[ -z "${ASCEND_RT_VISIBLE_DEVICES:-}" ]]; then
-    echo "Set ASCEND_RT_VISIBLE_DEVICES to two free chips of one card, e.g. 0,1" >&2
+    echo "Set ASCEND_RT_VISIBLE_DEVICES to ${QWEN_EXPECTED_CHIPS} free chip(s), e.g. 0,1 (one card)" >&2
     exit 2
 fi
 IFS=, read -ra QWEN_CHIPS <<< "$ASCEND_RT_VISIBLE_DEVICES"
-if (( ${#QWEN_CHIPS[@]} != 2 )); then
-    echo "ASCEND_RT_VISIBLE_DEVICES must list exactly two chips for TP=2" >&2
+if (( ${#QWEN_CHIPS[@]} != QWEN_EXPECTED_CHIPS )); then
+    echo "ASCEND_RT_VISIBLE_DEVICES must list exactly ${QWEN_EXPECTED_CHIPS} chip(s)" >&2
     exit 2
 fi
 if [[ -z "${ASCEND_TOOLKIT_HOME:-}" ]]; then
