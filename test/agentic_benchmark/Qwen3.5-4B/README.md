@@ -39,8 +39,8 @@ that alignment; in other turns it remains, as in real traffic.
 
 ## Server
 
-`tokenspeed/configs/attn_tp2.sh MAX_TOTAL_TOKENS` launches
-`python3 -m tokenspeed.cli serve` with: TP=2, BF16, `mha` attention, greedy
+`tokenspeed/configs/serve_engine.sh TP MAX_TOTAL_TOKENS PORT` launches
+`python3 -m tokenspeed.cli serve` with: BF16, `mha` attention, greedy
 sampling, eager mode (no prefill/decode graphs), 2,048-token chunked prefill,
 128-token prefix granularity, device prefix cache on, Host KVStore off, at most
 8 sequences and a 16,384-token model length. The gateway health probe timeout
@@ -57,6 +57,23 @@ attention layers, so capacity is smaller than the token count suggests:
 | `ample` | 524,288 (512) | All 8 concurrent conversations and their prefixes stay resident |
 | `tight` | 131,072 (128) | Concurrency 8 evicts and recomputes prefixes |
 
+The pool size is per engine. Two layouts use the same two chips:
+
+| Layout | Launcher | Shape |
+| --- | --- | --- |
+| `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS` | One TP=2 engine on `QWEN_PORT` |
+| `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX` | Two TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
+
+The `dp2_tp1` router uses the `cache_aware` policy. The engines publish no KV
+events for a hybrid model, so the router routes by a text radix tree of its own
+routing history: a later turn matches its conversation's earlier prompt and
+stays on that replica, which holds its prefix cache; a new conversation goes to
+the less loaded replica. The placement TTL (3,600 s) outlasts the gap between
+turns. Each replica holds its own copy of the weights and a full-width cache
+(each block takes twice the bytes of a TP=2 rank's), and serves about half of
+the conversations, so `tight` presses a replica less than the TP=2 engine.
+The router adds an HTTP hop in front of each engine's own gateway.
+
 ## Run
 
 The benchmark starts its own server on port 8000. If that port is in use,
@@ -69,13 +86,18 @@ Activate the TokenSpeed NPU environment and pick two free chips of one card
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/prepare.sh       # network, no NPU
-bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh ample tight
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh attn_tp2_ample dp2_tp1_ample
 ```
+
+Configs are `<layout>_<profile>`; list any of `attn_tp2_ample`,
+`attn_tp2_tight`, `dp2_tp1_ample` and `dp2_tp1_tight`.
 
 `prepare.sh` installs EvalScope into `tokenspeed/.venv-evalscope`, downloads the
 dataset, weights and tokenizer, and builds `tokenspeed/data/agentic_dataset.json`.
-`agentic_bench.sh` reruns it (cached), then per profile starts the server, waits
-for `/readiness`, runs `run_benchmark.sh`, and stops the server.
+`agentic_bench.sh` reruns it (cached), then per config starts the server, waits
+for `/readiness`, runs `run_benchmark.sh`, and stops the server. For `dp2_tp1`
+it also appends to `routing.csv` how many requests each replica finished
+(EvalScope warmup included).
 
 To replay against a server you started yourself with `configs/attn_tp2.sh`:
 
@@ -90,9 +112,9 @@ python3 "$BENCH_DIR/collect_outputs.py" "$SWEEP_DIR" \
 
 ## Results
 
-Outputs go to `tokenspeed/outputs/<UTC timestamp>_<suffix>/`: per-profile server,
-warmup and benchmark logs, EvalScope JSON/SQLite artifacts, `summary.csv` and
-`turns.csv`. Failed requests or a missing concurrency fail the collection.
+Outputs go to `tokenspeed/outputs/<UTC timestamp>_<suffix>/`: per-config server
+(router), engine (`dp2_tp1`), warmup and benchmark logs, EvalScope JSON/SQLite
+artifacts, `summary.csv`, `turns.csv` and, for `dp2_tp1`, `routing.csv`. Failed requests or a missing concurrency fail the collection.
 
 | `summary.csv` column | Definition |
 | --- | --- |

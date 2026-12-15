@@ -20,26 +20,33 @@
 # SOFTWARE.
 
 
-# Usage: agentic_bench.sh PROFILE...   (PROFILE: ample | tight)
-# Prepares assets, then per profile: start the server, replay, stop it.
+# Usage: agentic_bench.sh CONFIG...
+#   CONFIG: <layout>_<profile>, layout attn_tp2 (one TP=2 engine) or dp2_tp1
+#   (two TP=1 engines behind a cache-aware router), profile ample or tight;
+#   e.g. attn_tp2_ample dp2_tp1_ample.
+# Prepares assets, then per config: start the server, replay, stop it.
 set -euo pipefail
 
+USAGE="Usage: bash $0 CONFIG...   (CONFIG: {attn_tp2,dp2_tp1}_{ample,tight})"
 if (( $# == 0 )); then
-    echo "Usage: bash $0 PROFILE...   (PROFILE: ample | tight)" >&2
+    echo "$USAGE" >&2
     exit 2
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/model_config.sh"
-CONFIGS=()
+CONFIGS=("$@")
 TOTAL_TOKENS=()
-for PROFILE in "$@"; do
-    case "$PROFILE" in
+for CONFIG in "${CONFIGS[@]}"; do
+    case "$CONFIG" in
+        attn_tp2_* | dp2_tp1_*) ;;
+        *) echo "Unknown layout in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
+    esac
+    case "${CONFIG##*_}" in
         ample) TOTAL_TOKENS+=("$QWEN_AMPLE_TOTAL_TOKENS") ;;
         tight) TOTAL_TOKENS+=("$QWEN_TIGHT_TOTAL_TOKENS") ;;
-        *) echo "Unknown profile: $PROFILE (expected ample or tight)" >&2; exit 2 ;;
+        *) echo "Unknown profile in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
     esac
-    CONFIGS+=("attn_tp2_${PROFILE}")
 done
 for COMMAND in curl setsid; do
     if ! command -v "$COMMAND" > /dev/null; then
@@ -93,8 +100,13 @@ for INDEX in "${!CONFIGS[@]}"; do
     CONFIG=${CONFIGS[$INDEX]}
     SERVER_LOG="${SWEEP_DIR}/${CONFIG}.server.log"
     echo "=== ${CONFIG} (--max-total-tokens ${TOTAL_TOKENS[$INDEX]}) ==="
-    setsid bash "${SCRIPT_DIR}/configs/attn_tp2.sh" "${TOTAL_TOKENS[$INDEX]}" \
-        > "$SERVER_LOG" 2>&1 &
+    if [[ "$CONFIG" == dp2_tp1_* ]]; then
+        setsid bash "${SCRIPT_DIR}/configs/dp2_tp1.sh" "${TOTAL_TOKENS[$INDEX]}" \
+            "${SWEEP_DIR}/${CONFIG}" > "$SERVER_LOG" 2>&1 &
+    else
+        setsid bash "${SCRIPT_DIR}/configs/attn_tp2.sh" "${TOTAL_TOKENS[$INDEX]}" \
+            > "$SERVER_LOG" 2>&1 &
+    fi
     SERVER_PID=$!
     START=$SECONDS
     until curl --fail --silent --max-time 5 -o /dev/null \
@@ -104,8 +116,8 @@ for INDEX in "${!CONFIGS[@]}"; do
             tail -100 "$SERVER_LOG" >&2
             exit 1
         fi
-        if (( SECONDS - START >= 1800 )); then
-            echo "Timed out waiting for the server after 1800s:" >&2
+        if (( SECONDS - START >= 3600 )); then
+            echo "Timed out waiting for the server after 3600s:" >&2
             tail -100 "$SERVER_LOG" >&2
             exit 1
         fi
@@ -117,6 +129,15 @@ for INDEX in "${!CONFIGS[@]}"; do
         "${SCRIPT_DIR}/data/agentic_dataset.json" \
         "$SWEEP_DIR" "$CONFIG"
     stop_server
+    if [[ "$CONFIG" == dp2_tp1_* ]]; then
+        # Requests each replica finished (warmup included): the router's split.
+        for ENGINE in 0 1; do
+            FINISHED=$(grep -c "Req: chatcmpl-.* Finish" \
+                "${SWEEP_DIR}/${CONFIG}.engine${ENGINE}.log" || true)
+            echo "${CONFIG},engine${ENGINE},${FINISHED}" >> "${SWEEP_DIR}/routing.csv"
+        done
+        cat "${SWEEP_DIR}/routing.csv"
+    fi
 done
 
 python3 "${SCRIPT_DIR}/collect_outputs.py" "$SWEEP_DIR" \
