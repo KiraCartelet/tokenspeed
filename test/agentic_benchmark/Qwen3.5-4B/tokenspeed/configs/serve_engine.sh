@@ -20,20 +20,28 @@
 # SOFTWARE.
 
 
-# Usage: serve_engine.sh TP MAX_TOTAL_TOKENS PORT [extra server flags...]
-# One ts serve instance of Qwen3.5-4B with the eager BF16 path validated by
-# examples/homework1-4. ASCEND_RT_VISIBLE_DEVICES must name exactly TP chips.
-# `ts serve` also binds PORT + 1 for its control server.
+# Usage: serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS PORT [extra flags...]
+# One ts serve instance of Qwen3.5-4B in BF16. EXECUTION is eager (the path
+# validated by examples/homework1-4) or graph (decode replays NPU graphs
+# captured for batch sizes 1, 2, 4 and 8, padding the others; prefill stays
+# eager). ASCEND_RT_VISIBLE_DEVICES must name exactly TP chips. `ts serve` also
+# binds PORT + 1 for its control server.
 set -euo pipefail
 
-if (( $# < 3 )); then
-    echo "Usage: bash $0 TP MAX_TOTAL_TOKENS PORT [extra server flags...]" >&2
+if (( $# < 4 )); then
+    echo "Usage: bash $0 TP EXECUTION MAX_TOTAL_TOKENS PORT [extra flags...]" >&2
     exit 2
 fi
 TP=$1
-MAX_TOTAL_TOKENS=$2
-PORT=$3
-shift 3
+EXECUTION=$2
+MAX_TOTAL_TOKENS=$3
+PORT=$4
+shift 4
+case "$EXECUTION" in
+    eager) EXECUTION_FLAGS=(--enforce-eager) ;;
+    graph) EXECUTION_FLAGS=(--cudagraph-capture-sizes 1 2 4 8 --max-cudagraph-capture-size 8) ;;
+    *) echo "EXECUTION must be eager or graph, got: ${EXECUTION}" >&2; exit 2 ;;
+esac
 
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CONFIG_DIR}/../model_config.sh"
@@ -62,7 +70,7 @@ exec python3 -m tokenspeed.cli serve \
     --sampling-backend greedy \
     --disable-prefill-graph \
     --disable-pdl \
-    --enforce-eager \
+    "${EXECUTION_FLAGS[@]}" \
     --disable-autotune \
     --max-model-len "$QWEN_MAX_MODEL_LEN" \
     --max-num-seqs 8 \

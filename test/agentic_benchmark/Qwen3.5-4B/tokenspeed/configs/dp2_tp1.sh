@@ -45,7 +45,7 @@ ENGINE_PORTS=($((QWEN_PORT + 10)) $((QWEN_PORT + 20)))
 ENGINE_PIDS=()
 for INDEX in 0 1; do
     ASCEND_RT_VISIBLE_DEVICES=${CHIPS[$INDEX]} bash "${CONFIG_DIR}/serve_engine.sh" \
-        1 "$MAX_TOTAL_TOKENS" "${ENGINE_PORTS[$INDEX]}" \
+        1 eager "$MAX_TOTAL_TOKENS" "${ENGINE_PORTS[$INDEX]}" \
         > "${LOG_PREFIX}.engine${INDEX}.log" 2>&1 &
     ENGINE_PIDS+=($!)
 done

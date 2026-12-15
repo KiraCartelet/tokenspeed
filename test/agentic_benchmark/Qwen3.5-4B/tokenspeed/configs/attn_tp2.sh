@@ -30,4 +30,4 @@ if (( $# < 1 )); then
 fi
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CONFIG_DIR}/../model_config.sh"
-exec bash "${CONFIG_DIR}/serve_engine.sh" 2 "$1" "$QWEN_PORT" "${@:2}"
+exec bash "${CONFIG_DIR}/serve_engine.sh" 2 eager "$1" "$QWEN_PORT" "${@:2}"

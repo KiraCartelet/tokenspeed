@@ -39,9 +39,11 @@ that alignment; in other turns it remains, as in real traffic.
 
 ## Server
 
-`tokenspeed/configs/serve_engine.sh TP MAX_TOTAL_TOKENS PORT` launches
+`tokenspeed/configs/serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS PORT` launches
 `python3 -m tokenspeed.cli serve` with: BF16, `mha` attention, greedy
-sampling, eager mode (no prefill/decode graphs), 2,048-token chunked prefill,
+sampling, EXECUTION `eager` (no graphs) or `graph` (decode replays NPU graphs
+captured for batch sizes 1, 2, 4 and 8, padding the others; prefill stays
+eager), 2,048-token chunked prefill,
 128-token prefix granularity, device prefix cache on, Host KVStore off, at most
 8 sequences and a 16,384-token model length. The gateway health probe timeout
 is raised to 300 s: a 2,048-token prefill step takes about 30 s on this path,
@@ -61,8 +63,9 @@ The pool size is per engine. Two layouts use the same two chips:
 
 | Layout | Launcher | Shape |
 | --- | --- | --- |
-| `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS` | One TP=2 engine on `QWEN_PORT` |
-| `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX` | Two TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
+| `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
+| `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS` | The same engine with decode NPU graphs |
+| `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
 
 The `dp2_tp1` router uses the `cache_aware` policy. The engines publish no KV
 events for a hybrid model, so the router routes by a text radix tree of its own
@@ -89,8 +92,13 @@ bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/prepare.sh       # network, no
 bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh attn_tp2_ample dp2_tp1_ample
 ```
 
-Configs are `<layout>_<profile>`; list any of `attn_tp2_ample`,
-`attn_tp2_tight`, `dp2_tp1_ample` and `dp2_tp1_tight`.
+Configs are `<layout>_<profile>`, e.g. `attn_tp2_ample`,
+`attn_tp2_graph_ample` or `dp2_tp1_tight`.
+
+`tokenspeed/compare_execution.py` checks that graph decode generates the same
+greedy tokens as eager: run it once per `--execution` on the same prompts and
+compare the two outputs (batch sizes 1, 3, 4, 5 and 8 cover captured and padded
+replays).
 
 `prepare.sh` installs EvalScope into `tokenspeed/.venv-evalscope`, downloads the
 dataset, weights and tokenizer, and builds `tokenspeed/data/agentic_dataset.json`.
@@ -130,7 +138,7 @@ history) with the mean prompt length, showing how latency grows with context.
 
 ## TP communication profile
 
-`tokenspeed/profile_tp.sh TP` measures how much of a forward TP=2 spends on
+`tokenspeed/profile_tp.sh TP EXECUTION` measures how much of a forward TP=2 spends on
 collectives, to decide between TP=2 and two TP=1 replicas. It runs an
 in-process engine with the server settings above (stop the benchmark server
 first) and captures, with torch_npu's profiler at Level1:
@@ -149,12 +157,13 @@ trace on the current per-token GDN prefill).
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 2
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 2 eager
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 2 graph
 export ASCEND_RT_VISIBLE_DEVICES=0      # TP=1 reference on one chip
-bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 1
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/profile_tp.sh 1 eager
 ```
 
-Traces go to `tokenspeed/outputs/tp_profile_tp<TP>_<UTC time>/`, unparsed;
+Traces go to `tokenspeed/outputs/tp_profile_tp<TP>_<EXECUTION>_<UTC time>/`, unparsed;
 `summarize_tp_profile.py` parses them once and writes `summary.json` and
 `summary.md` there (rerun it on the directory to re-report). Per scenario and
 rank it reports:
@@ -163,7 +172,7 @@ rank it reports:
 | --- | --- |
 | device step, compute, comm, overlap, free | Ascend step trace; free is device idle waiting for the host |
 | exposed comm (share) | Communication not hidden by compute, waiting included, over the device step |
-| collectives/forward | HCCL calls and payload counted at the comm backend |
+| collectives/forward | HCCL calls and payload counted at the comm backend (none under graph replay, which bypasses it) |
 | transfer | Per collective, the shorter of the two ranks' kernel times, summed per step |
 | peer wait | Each rank's collective time beyond that transfer: waiting for a late peer |
 | skew | Rank 1's collective start minus rank 0's; positive means rank 1 is late |

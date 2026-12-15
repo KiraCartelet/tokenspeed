@@ -184,6 +184,9 @@ def history(conversation: list[dict], turns: int, reply: str) -> list[dict]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tp", type=int, choices=[1, 2], required=True)
+    # eager matches the benchmark server; graph replays captured decode graphs
+    # (prefill stays eager either way).
+    parser.add_argument("--execution", choices=["eager", "graph"], required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--revision", required=True)
@@ -246,7 +249,12 @@ def main() -> None:
         sampling_backend="greedy",
         disable_prefill_graph=True,
         disable_pdl=True,
-        enforce_eager=True,
+        enforce_eager=args.execution == "eager",
+        **(
+            dict(cudagraph_capture_sizes=[1, 2, 4, 8], max_cudagraph_capture_size=8)
+            if args.execution == "graph"
+            else {}
+        ),
         disable_autotune=True,
         max_model_len=args.max_model_len,
         max_num_seqs=8,

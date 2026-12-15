@@ -20,17 +20,20 @@
 # SOFTWARE.
 
 
-# Usage: profile_tp.sh TP   (TP: 1 | 2; ASCEND_RT_VISIBLE_DEVICES lists TP chips)
+# Usage: profile_tp.sh TP EXECUTION
+#   TP: 1 | 2 (ASCEND_RT_VISIBLE_DEVICES lists TP chips); EXECUTION: eager (the
+#   benchmark server's mode) | graph (decode graphs captured and replayed).
 # Captures prefill/decode traces with profile_tp.py, then parses and summarizes
 # them. Needs prepare.sh to have built the dataset; the NPU must be free of the
 # benchmark server (this runs its own in-process engine).
 set -euo pipefail
 
-if (( $# != 1 )) || [[ "$1" != 1 && "$1" != 2 ]]; then
-    echo "Usage: bash $0 TP   (TP: 1 | 2)" >&2
+if (( $# != 2 )) || [[ "$1" != 1 && "$1" != 2 ]] || [[ "$2" != eager && "$2" != graph ]]; then
+    echo "Usage: bash $0 TP EXECUTION   (TP: 1 | 2; EXECUTION: eager | graph)" >&2
     exit 2
 fi
 TP=$1
+EXECUTION=$2
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/model_config.sh"
 QWEN_EXPECTED_CHIPS=$TP
@@ -46,11 +49,12 @@ if [[ ! -s "$DATASET" || ! -s "${QWEN_TOKENIZER_PATH}/tokenizer_config.json" ]];
 fi
 
 mkdir -p "${SCRIPT_DIR}/outputs"
-OUTPUT="${SCRIPT_DIR}/outputs/tp_profile_tp${TP}_$(date -u +%Y%m%d_%H%M%S)"
+OUTPUT="${SCRIPT_DIR}/outputs/tp_profile_tp${TP}_${EXECUTION}_$(date -u +%Y%m%d_%H%M%S)"
 export QWEN_TP_PROFILE_DIR="$OUTPUT"
 echo "Profile outputs: ${OUTPUT}"
 python3 "${SCRIPT_DIR}/profile_tp.py" \
     --tp "$TP" \
+    --execution "$EXECUTION" \
     --output "$OUTPUT" \
     --model "$QWEN_MODEL_ID" \
     --revision "$QWEN_MODEL_REVISION" \
