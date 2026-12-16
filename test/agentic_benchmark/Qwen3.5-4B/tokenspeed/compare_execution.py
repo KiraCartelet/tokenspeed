@@ -36,6 +36,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tp", type=int, choices=[1, 2], required=True)
     parser.add_argument("--execution", choices=["eager", "graph"], required=True)
+    parser.add_argument("--scheduling", choices=["separate", "mixed"], required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--tokenizer", required=True)
@@ -86,17 +87,18 @@ def main() -> None:
         max_num_seqs=8,
         max_total_tokens=args.max_total_tokens,
         chunked_prefill_size=2048,
+        enable_mixed_batch=args.scheduling == "mixed",
         prefix_granularity=128,
-        # Every batch starts cold, so each runs prefill and then decodes at
-        # exactly its batch size.
+        # Keep batches cold so the larger ones span multiple prefill rounds.
         enable_prefix_caching=False,
         disable_kvstore=True,
         seed=42,
-        log_level="warning",
+        log_level="info",
     )
     results = {}
     try:
-        # 3, 5, 6 and 7 replay the next captured size with padding rows.
+        # With 1024-token prompts, batches above two can mix pending prompts
+        # with already decoding requests, then return to pure decode.
         for batch in (1, 3, 4, 5, 8):
             outputs = engine.generate(
                 input_ids=prompts[:batch],
@@ -107,6 +109,10 @@ def main() -> None:
                 },
             )
             results[batch] = [output["output_ids"] for output in outputs]
+            if len(results[batch]) != batch or any(
+                len(ids) != args.new_tokens for ids in results[batch]
+            ):
+                raise RuntimeError(f"Incomplete generation for batch {batch}")
     finally:
         engine.shutdown()
     args.output.write_text(json.dumps(results))

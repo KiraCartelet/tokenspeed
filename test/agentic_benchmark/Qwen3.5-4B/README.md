@@ -65,6 +65,7 @@ The pool size is per engine. Two layouts use the same two chips:
 | --- | --- | --- |
 | `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
 | `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS` | The same engine with decode NPU graphs |
+| `attn_tp2_graph_mixed` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS --enable-mixed-batch` | Experimental mixed prefill/decode, graph replay only for pure decode |
 | `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
 
 The `dp2_tp1` router uses the `cache_aware` policy. The engines publish no KV
@@ -96,9 +97,46 @@ Configs are `<layout>_<profile>`, e.g. `attn_tp2_ample`,
 `attn_tp2_graph_ample` or `dp2_tp1_tight`.
 
 `tokenspeed/compare_execution.py` checks that graph decode generates the same
-greedy tokens as eager: run it once per `--execution` on the same prompts and
+greedy tokens as eager: run it once per `--execution` with the same
+`--scheduling separate` or `--scheduling mixed` and prompts and
 compare the two outputs (batch sizes 1, 3, 4, 5 and 8 cover captured and padded
 replays).
+
+### Mixed scheduling smoke test
+
+The non-speculative MHA path shares one model forward, not one attention
+kernel. The prologue writes both spans. MHA runs prefill on the leading
+tokens and paged decode on the trailing one-token requests, avoiding padding
+each decode query to the longest prompt. GDN uses its existing variable-length
+scan for both. A mixed step still takes prefill time; a speedup is not guaranteed.
+
+After preparation, from the repository root with two free chips selected:
+
+```bash
+source test/agentic_benchmark/Qwen3.5-4B/tokenspeed/model_config.sh
+QWEN_EXPECTED_CHIPS=2
+source "$QWEN_BENCH_DIR/npu_env.sh"
+mkdir -p "$QWEN_BENCH_DIR/outputs"
+out=$(mktemp -d "$QWEN_BENCH_DIR/outputs/mixed_check_XXXXXX")
+echo "$out"
+for mode in eager graph; do
+  python "$QWEN_BENCH_DIR/compare_execution.py" --tp 2 --execution "$mode" \
+    --scheduling mixed --model "$QWEN_MODEL_ID" --revision "$QWEN_MODEL_REVISION" \
+    --tokenizer "$QWEN_TOKENIZER_PATH" --dataset "$QWEN_BENCH_DIR/data/agentic_dataset.json" \
+    --max-model-len "$QWEN_MAX_MODEL_LEN" --max-total-tokens "$QWEN_AMPLE_TOTAL_TOKENS" \
+    --prompt-tokens 1024 --new-tokens 64 --output "$out/$mode.json" \
+    > "$out/$mode.log" 2>&1 || break
+done
+grep -m1 -F 'Mix batch.' "$out/eager.log" &&
+grep -m1 -F 'Mix batch.' "$out/graph.log" &&
+cmp "$out/eager.json" "$out/graph.json"
+```
+
+Require actual `Mix batch.` dispatches in both logs and investigate any
+divergence before benchmarking. This cold check does not test prefix reuse.
+For the multi-turn comparison run `bash "$QWEN_BENCH_DIR/agentic_bench.sh"
+attn_tp2_graph_ample attn_tp2_graph_mixed_ample`. Both use a 2,048-token
+budget. Check for mixed rounds during measured traffic, not just warmup.
 
 `prepare.sh` installs EvalScope into `tokenspeed/.venv-evalscope`, downloads the
 dataset, weights and tokenizer, and builds `tokenspeed/data/agentic_dataset.json`.

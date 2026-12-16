@@ -22,13 +22,13 @@
 
 # Usage: agentic_bench.sh CONFIG...
 #   CONFIG: <layout>_<profile>, layout attn_tp2 (one eager TP=2 engine),
-#   attn_tp2_graph (the same with decode NPU graphs) or dp2_tp1 (two eager
+#   attn_tp2_graph (decode NPU graphs), attn_tp2_graph_mixed or dp2_tp1 (two eager
 #   TP=1 engines behind a cache-aware router), profile ample or tight;
 #   e.g. attn_tp2_ample attn_tp2_graph_ample.
 # Prepares assets, then per config: start the server, replay, stop it.
 set -euo pipefail
 
-USAGE="Usage: bash $0 CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,dp2_tp1}_{ample,tight})"
+USAGE="Usage: bash $0 CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,attn_tp2_graph_mixed,dp2_tp1}_{ample,tight})"
 if (( $# == 0 )); then
     echo "$USAGE" >&2
     exit 2
@@ -39,8 +39,8 @@ source "${SCRIPT_DIR}/model_config.sh"
 CONFIGS=("$@")
 TOTAL_TOKENS=()
 for CONFIG in "${CONFIGS[@]}"; do
-    case "$CONFIG" in
-        attn_tp2_ample | attn_tp2_tight | attn_tp2_graph_* | dp2_tp1_*) ;;
+    case "${CONFIG%_*}" in
+        attn_tp2 | attn_tp2_graph | attn_tp2_graph_mixed | dp2_tp1) ;;
         *) echo "Unknown layout in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
     esac
     case "${CONFIG##*_}" in
@@ -105,7 +105,13 @@ for INDEX in "${!CONFIGS[@]}"; do
         setsid bash "${SCRIPT_DIR}/configs/dp2_tp1.sh" "${TOTAL_TOKENS[$INDEX]}" \
             "${SWEEP_DIR}/${CONFIG}" > "$SERVER_LOG" 2>&1 &
     else
-        setsid bash "${SCRIPT_DIR}/configs/${CONFIG%_*}.sh" "${TOTAL_TOKENS[$INDEX]}" \
+        LAYOUT=${CONFIG%_*}
+        EXTRA_FLAGS=()
+        if [[ "$LAYOUT" == attn_tp2_graph_mixed ]]; then
+            LAYOUT=attn_tp2_graph
+            EXTRA_FLAGS=(--enable-mixed-batch)
+        fi
+        setsid bash "${SCRIPT_DIR}/configs/${LAYOUT}.sh" "${TOTAL_TOKENS[$INDEX]}" "${EXTRA_FLAGS[@]}" \
             > "$SERVER_LOG" 2>&1 &
     fi
     SERVER_PID=$!

@@ -16,6 +16,7 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -160,6 +161,63 @@ class RouterOverMhaLeavesTest(unittest.TestCase):
         # own table, so the two groups disagree, proving no shared table.
         swa_locs = router.write_locations(_layer(SWA), ForwardMode.DECODE)
         self.assertEqual(swa_locs.tolist(), [12])
+
+    def test_mixed_prefill_and_decode_use_disjoint_cache_rows(self):
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.layers.attention.backends.paged import mha
+
+        router, leaves = self._router(group_ids=(FULL,))
+        leaf = leaves[FULL]
+        table = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=torch.int32)
+        lengths = torch.tensor([3], dtype=torch.int32)
+        prefix = torch.tensor([4], dtype=torch.int32)
+        router.init_forward_metadata(
+            3,
+            1,
+            torch.arange(3, dtype=torch.int32),
+            torch.tensor([7, 5, 10], dtype=torch.int32),
+            ForwardMode.MIXED,
+            block_tables={FULL: table},
+            block_tables_cpu={},
+            extend_seq_lens=lengths,
+            extend_seq_lens_cpu=lengths,
+            extend_prefix_lens=prefix,
+            extend_prefix_lens_cpu=prefix,
+            extend_replay_lens_cpu=torch.zeros_like(lengths),
+            extend_prompt_lens_cpu=prefix + lengths,
+            extend_with_prefix=True,
+            query_shard=None,
+        )
+        layer = _layer(FULL)
+        layer.tp_q_head_num = layer.tp_k_head_num = layer.tp_v_head_num = 8
+        layer.qk_head_dim = layer.v_head_dim = 16
+        layer.sliding_window_size = -1
+        layer.logit_cap = 0.0
+        slots = router.padded_write_locations(layer, ForwardMode.MIXED, 5)
+        self.assertEqual(slots.tolist(), [8, 9, 10, 20, 37])
+        q = torch.randn(5, 8, 16)
+        with (
+            patch.object(leaf, "plan", return_value={}),
+            patch.object(leaf, "_get_kv_cache", return_value=(None, None)),
+            patch.object(
+                mha, "mha_extend_with_kvcache", side_effect=lambda **kw: kw["q"] + 1
+            ) as extend,
+            patch.object(
+                mha, "mha_decode_with_kvcache", side_effect=lambda **kw: kw["q"] - 1
+            ) as decode,
+        ):
+            out = leaf.forward_extend(q, q, q, layer, slots, None, 3)
+        torch.testing.assert_close(out.view_as(q), torch.cat((q[:3] + 1, q[3:] - 1)))
+        for call, rows, lens in (
+            (extend, table[:1], [7]),
+            (decode, table[1:], [5, 10]),
+        ):
+            args = call.call_args.kwargs
+            self.assertEqual(args["cache_seqlens"].tolist(), lens)
+            torch.testing.assert_close(args["page_table"][:, :3], rows)
+        self.assertEqual(decode.call_args.kwargs["max_seqlen_q"], 1)
+        self._refresh(router, {FULL: table[:1]}, torch.tensor([8], dtype=torch.int32))
+        self.assertEqual(leaf.forward_decode_metadata.seq_lens.tolist(), [8])
 
     def test_unknown_group_id_raises_even_with_a_sole_leaf(self):
         # The old single-group fallback (empty/unknown group_id -> the only

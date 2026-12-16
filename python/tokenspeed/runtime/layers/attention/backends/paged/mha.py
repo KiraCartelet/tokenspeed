@@ -72,6 +72,7 @@ def _slice_extend_inputs(metadata, *tensors):
 
 @dataclass(kw_only=True)
 class MHAExtendMetadata:
+    num_decodes: int
     # Device-side metadata:
     # - seq_lens: total length after this step
     # - extend_seq_lens: length of new tokens
@@ -147,7 +148,7 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.forward_extend_metadata = None
 
     def supports_narrowed_draft_decode(self, forward_mode: ForwardMode) -> bool:
-        # Decode metadata exists only in decode rounds.
+        # Mixed target metadata covers only the trailing decode requests.
         return forward_mode.is_decode()
 
     # ------------------------------------------------------------------
@@ -173,12 +174,32 @@ class MHAAttnBackend(PagedAttentionBackend):
     ) -> None:
         reject_query_shard(query_shard, "MHAAttnBackend")
         del page_table_cpu
-        assert not forward_mode.is_mixed(), "mha backend does not support mixed batch"
         if not forward_mode.is_extend_or_mixed():
             raise RuntimeError(
                 "MHA decode metadata goes through refresh_decode_metadata; "
-                f"init_forward_metadata only serves extend ({forward_mode})"
+                f"init_forward_metadata only serves extend/mixed ({forward_mode})"
             )
+
+        num_decodes = 0
+        if forward_mode.is_mixed():
+            if self.is_draft or self.spec_num_tokens != 1:
+                raise NotImplementedError(
+                    "MHA mixed batches require non-speculative decode"
+                )
+            if not 0 < num_extends < bs:
+                raise ValueError(
+                    "MHA mixed batches require both extend and decode rows"
+                )
+            # Keep one-token queries out of the padded prefill rectangle.
+            # The prologue has already been assigned write slots for both spans.
+            num_decodes = bs - num_extends
+            self.refresh_decode_metadata(
+                num_decodes,
+                num_decodes,
+                seq_lens[num_extends:bs],
+                page_table[num_extends:bs],
+            )
+            bs = num_extends
 
         seq_lens = seq_lens[:bs]
         extend_seq_lens = extend_seq_lens[:bs]
@@ -195,6 +216,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             (1, 0),
         )
         self.forward_extend_metadata = MHAExtendMetadata(
+            num_decodes=num_decodes,
             page_table=page_table[:bs],
             seq_lens=seq_lens,
             extend_seq_lens=extend_seq_lens,
@@ -272,6 +294,15 @@ class MHAAttnBackend(PagedAttentionBackend):
         assert layer.qk_head_dim == layer.v_head_dim
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        return self._forward_decode(q, layer, token_to_kv_pool, kwargs.get("sinks"))
+
+    def _forward_decode(
+        self,
+        q: torch.Tensor,
+        layer: PagedAttention,
+        token_to_kv_pool,
+        sinks: torch.Tensor | None,
+    ) -> torch.Tensor:
         metadata = self.forward_decode_metadata
 
         scale_kwargs = {}
@@ -292,7 +323,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             cache_seqlens=metadata.seq_lens,
             window_left=layer.sliding_window_size,
             logit_cap=layer.logit_cap,
-            sinks=kwargs.get("sinks"),
+            sinks=sinks,
             max_seqlen_k=self.max_context_len,
             max_seqlen_q=max_seqlen_q,
             solution=self.kernel_solution,
@@ -327,8 +358,18 @@ class MHAAttnBackend(PagedAttentionBackend):
         )
         extend_mode = plan.get("extend_mode", "prewrite")
         if metadata.max_extend_prefix_len == 0 and extend_mode == "postwrite":
-            return self._forward_prefill(q, k, v, layer, metadata, sinks)
-        return self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+            output = self._forward_prefill(q, k, v, layer, metadata, sinks)
+        else:
+            output = self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+        if not metadata.num_decodes:
+            return output
+
+        # The extend helpers slice to the live prefix. The suffix attends
+        # its own paged history using the same kernel as standalone decode.
+        start = metadata.cu_extend_seq_lens_cpu[-1]
+        end = start + metadata.num_decodes
+        decoded = self._forward_decode(q[start:end], layer, token_to_kv_pool, sinks)
+        return torch.cat((output, decoded), dim=0)
 
     def _forward_prefill(
         self,
