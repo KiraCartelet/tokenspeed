@@ -20,7 +20,7 @@
 # SOFTWARE.
 
 
-# Usage: dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX
+# Usage: dp2_tp1.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE LOG_PREFIX
 # Two independent TP=1 engines, one per chip of ASCEND_RT_VISIBLE_DEVICES, on
 # QWEN_PORT + 10 and + 20 (their control servers take + 11 and + 21), behind a
 # cache-aware smg router on QWEN_PORT. Engine logs go to
@@ -28,12 +28,14 @@
 # group signal stops the router and both engines.
 set -euo pipefail
 
-if (( $# != 2 )); then
-    echo "Usage: bash $0 MAX_TOTAL_TOKENS LOG_PREFIX" >&2
+if (( $# != 4 )); then
+    echo "Usage: bash $0 MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE LOG_PREFIX" >&2
     exit 2
 fi
 MAX_TOTAL_TOKENS=$1
-LOG_PREFIX=$2
+MAX_NUM_SEQS=$2
+HOST_CACHE=$3
+LOG_PREFIX=$4
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CONFIG_DIR}/../model_config.sh"
 IFS=, read -ra CHIPS <<< "${ASCEND_RT_VISIBLE_DEVICES:-}"
@@ -45,7 +47,7 @@ ENGINE_PORTS=($((QWEN_PORT + 10)) $((QWEN_PORT + 20)))
 ENGINE_PIDS=()
 for INDEX in 0 1; do
     ASCEND_RT_VISIBLE_DEVICES=${CHIPS[$INDEX]} bash "${CONFIG_DIR}/serve_engine.sh" \
-        1 eager "$MAX_TOTAL_TOKENS" "${ENGINE_PORTS[$INDEX]}" \
+        1 eager "$MAX_TOTAL_TOKENS" "$MAX_NUM_SEQS" "$HOST_CACHE" "${ENGINE_PORTS[$INDEX]}" \
         > "${LOG_PREFIX}.engine${INDEX}.log" 2>&1 &
     ENGINE_PIDS+=($!)
 done

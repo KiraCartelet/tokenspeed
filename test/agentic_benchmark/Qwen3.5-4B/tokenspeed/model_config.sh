@@ -43,4 +43,8 @@ QWEN_MAX_MODEL_LEN=16384
 # blocks) evicts at concurrency 8 and recomputes prefixes.
 QWEN_AMPLE_TOTAL_TOKENS=524288
 QWEN_TIGHT_TOTAL_TOKENS=131072
+# Cache experiment E3 (profiles.sh): 192 blocks.
+QWEN_TIGHT192_TOTAL_TOKENS=196608
+# Cache experiment E4 (profiles.sh): mean 1 s exponential gap before each turn.
+QWEN_JITTER_REQUEST_RATE=1
 QWEN_PORT=${QWEN_PORT:-8000}

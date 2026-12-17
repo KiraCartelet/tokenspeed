@@ -20,15 +20,15 @@
 # SOFTWARE.
 
 
-# Usage: attn_tp2_graph.sh MAX_TOTAL_TOKENS [extra server flags...]
+# Usage: attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE [extra server flags...]
 # attn_tp2.sh with decode NPU graphs: one TP=2 engine on the two chips of
 # ASCEND_RT_VISIBLE_DEVICES, on QWEN_PORT.
 set -euo pipefail
 
-if (( $# < 1 )); then
-    echo "Usage: bash $0 MAX_TOTAL_TOKENS [extra server flags...]" >&2
+if (( $# < 3 )); then
+    echo "Usage: bash $0 MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE [extra server flags...]" >&2
     exit 2
 fi
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${CONFIG_DIR}/../model_config.sh"
-exec bash "${CONFIG_DIR}/serve_engine.sh" 2 graph "$1" "$QWEN_PORT" "${@:2}"
+exec bash "${CONFIG_DIR}/serve_engine.sh" 2 graph "$1" "$2" "$3" "$QWEN_PORT" "${@:4}"

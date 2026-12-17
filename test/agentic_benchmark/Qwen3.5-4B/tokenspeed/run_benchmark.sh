@@ -23,8 +23,12 @@
 # Replay the multi-turn sweep against a running server; leaves it running.
 set -euo pipefail
 
-if (( $# != 4 )); then
-    echo "Usage: bash $0 EVALSCOPE_BIN DATASET_PATH SWEEP_DIR CONFIG_NAME" >&2
+# SWEEP: full (concurrency 1, 2, 4, 8) or c8 (concurrency 8 only, the same
+# conversations 16-31 as the full sweep's last level). REQUEST_RATE: none, or
+# EvalScope's --rate, under which every conversation sleeps an exponential gap
+# of mean 1 / REQUEST_RATE seconds before each turn (simulated tool latency).
+if (( $# != 6 )); then
+    echo "Usage: bash $0 EVALSCOPE_BIN DATASET_PATH SWEEP_DIR CONFIG_NAME SWEEP REQUEST_RATE" >&2
     exit 2
 fi
 
@@ -34,6 +38,17 @@ EVALSCOPE_BIN=$1
 DATASET_PATH=$2
 SWEEP_DIR=$3
 CONFIG_NAME=$4
+SWEEP=$5
+REQUEST_RATE=$6
+case "$SWEEP" in
+    full) SWEEP_ARGS=(--number 4 4 8 16 --parallel 1 2 4 8) ;;
+    c8) SWEEP_ARGS=(--number 16 --parallel 8 --dataset-offset 16) ;;
+    *) echo "SWEEP must be full or c8, got: ${SWEEP}" >&2; exit 2 ;;
+esac
+RATE_ARGS=()
+if [[ "$REQUEST_RATE" != none ]]; then
+    RATE_ARGS=(--rate "$REQUEST_RATE")
+fi
 mkdir -p "$SWEEP_DIR"
 
 python3 - "$DATASET_PATH" "$QWEN_MODEL_ID" "$QWEN_MODEL_REVISION" \
@@ -71,18 +86,32 @@ COMMON_ARGS=(
     --extra-args "$EXTRA_ARGS"
 )
 
+# EvalScope draws the --rate gaps from NumPy's global generator; seed it so
+# every jitter run sleeps the same sequence of gaps.
+evalscope_perf() {
+    "$(dirname "$EVALSCOPE_BIN")/python" -c '
+import sys
+
+import numpy
+
+numpy.random.seed(0)
+sys.argv = ["evalscope", *sys.argv[1:]]
+from evalscope.cli.cli import run_cmd
+
+sys.exit(run_cmd())
+' perf "$@"
+}
+
 # Warmup conversations 68-69 do not overlap the measured conversations 0-31.
-"$EVALSCOPE_BIN" perf "${COMMON_ARGS[@]}" \
+evalscope_perf "${COMMON_ARGS[@]}" \
     --number 2 \
     --parallel 2 \
     --dataset-offset 68 \
     --outputs-dir "${SWEEP_DIR}/.warmup/${CONFIG_NAME}" \
     2>&1 | tee "${SWEEP_DIR}/${CONFIG_NAME}.warmup.log"
 
-# EvalScope advances the dataset offset between levels: 0, 4, 8, 16.
-"$EVALSCOPE_BIN" perf "${COMMON_ARGS[@]}" \
-    --number 4 4 8 16 \
-    --parallel 1 2 4 8 \
+# A full sweep advances the dataset offset between levels: 0, 4, 8, 16.
+evalscope_perf "${COMMON_ARGS[@]}" "${SWEEP_ARGS[@]}" "${RATE_ARGS[@]}" \
     --name "$CONFIG_NAME" \
     --outputs-dir "$SWEEP_DIR" \
     --no-timestamp \

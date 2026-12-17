@@ -142,3 +142,36 @@ def test_collector_rejects_failed_or_missing_runs(sweep):
 
     summary_path.unlink()
     assert "Expected concurrencies" in collect(sweep).stderr
+
+
+def profile(name: str) -> subprocess.CompletedProcess[str]:
+    script = (
+        f'source "{BENCH_DIR}/model_config.sh"; source "{BENCH_DIR}/profiles.sh"; '
+        f'qwen_profile {name} && echo "$QWEN_PROFILE_TOTAL_TOKENS '
+        '$QWEN_PROFILE_MAX_NUM_SEQS $QWEN_PROFILE_HOST_CACHE $QWEN_PROFILE_REQUEST_RATE"'
+    )
+    return subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "settings"),
+    [
+        ("tight", "131072 8 off none"),
+        # Each cache experiment changes exactly one setting of tight.
+        ("tightl2", "131072 8 on none"),
+        ("tightseq6", "131072 6 off none"),
+        ("tight192", "196608 8 off none"),
+        ("tightjitter", "131072 8 off 1"),
+        ("amplejitter", "524288 8 off 1"),
+    ],
+)
+def test_cache_experiment_profiles(name, settings):
+    result = profile(name)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == settings
+
+
+def test_unknown_profile_fails():
+    assert profile("tight_l2").returncode != 0

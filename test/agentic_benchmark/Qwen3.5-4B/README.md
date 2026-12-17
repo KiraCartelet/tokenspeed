@@ -39,34 +39,47 @@ that alignment; in other turns it remains, as in real traffic.
 
 ## Server
 
-`tokenspeed/configs/serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS PORT` launches
+`tokenspeed/configs/serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE PORT` launches
 `python3 -m tokenspeed.cli serve` with: BF16, `mha` attention, greedy
 sampling, EXECUTION `eager` (no graphs) or `graph` (decode replays NPU graphs
 captured for batch sizes 1, 2, 4 and 8, padding the others; prefill stays
 eager), 2,048-token chunked prefill,
-128-token prefix granularity, device prefix cache on, Host KVStore off, at most
-8 sequences and a 16,384-token model length. The gateway health probe timeout
+128-token prefix granularity, device prefix cache on, Host KVStore `off` or `on`
+(twice the Device pool, direct IO), MAX_NUM_SEQS sequences and a 16,384-token
+model length. The gateway health probe timeout
 is raised to 300 s: a 2,048-token prefill step takes about 30 s on this path,
 and the default 5 s probe would mark the only worker unhealthy mid-sweep.
 
-Two cache pool profiles select `--max-total-tokens`. The pool is cut into
-1,024-token LCM blocks; besides KV, each running request and each cached prefix
-boundary holds whole blocks for the GDN recurrent state of the 24 linear
-attention layers, so capacity is smaller than the token count suggests:
+Profiles (`tokenspeed/profiles.sh`) select the cache pool, sequence limit, Host
+cache and client pacing. The pool is cut into 1,024-token LCM blocks; besides
+KV, each running request and each cached prefix boundary holds whole blocks for
+the GDN recurrent state of the 24 linear attention layers, so capacity is
+smaller than the token count suggests:
 
-| Profile | Tokens (blocks) | Purpose |
-| --- | --- | --- |
-| `ample` | 524,288 (512) | All 8 concurrent conversations and their prefixes stay resident |
-| `tight` | 131,072 (128) | Concurrency 8 evicts and recomputes prefixes |
+| Profile | Tokens (blocks) | Max seqs | Host cache | Turn gap | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `ample` | 524,288 (512) | 8 | off | none | All 8 concurrent conversations and their prefixes stay resident |
+| `tight` | 131,072 (128) | 8 | off | none | Concurrency 8 evicts and recomputes prefixes |
+| `tightl2` (E1) | 131,072 (128) | 8 | on | none | Evicted prefixes reload from Host L2 instead of recomputing |
+| `tightseq6` (E2) | 131,072 (128) | 6 | off | none | Capping admission keeps the resident conversations' prefixes |
+| `tight192` (E3) | 196,608 (192) | 8 | off | none | Locates the capacity cliff between 128 and 512 blocks |
+| `tightjitter` (E4) | 131,072 (128) | 8 | off | Exp(mean 1 s) | Desynchronized turns, as tool latency would make them |
+| `amplejitter` (E4) | 524,288 (512) | 8 | off | Exp(mean 1 s) | No-eviction reference for `tightjitter` |
+
+The turn gap is EvalScope's `--rate 1`: each conversation sleeps an exponential
+gap of mean 1 s before every turn (NumPy seeded, so runs repeat the same gaps).
+The gap is outside each request's latency but inside the test duration, so
+compare jitter runs on latency and cache hit and with `amplejitter`, not with
+gap-free throughput.
 
 The pool size is per engine. Two layouts use the same two chips:
 
 | Layout | Launcher | Shape |
 | --- | --- | --- |
-| `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
-| `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS` | The same engine with decode NPU graphs |
-| `attn_tp2_graph_mixed` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS --enable-mixed-batch` | Experimental mixed prefill/decode, graph replay only for pure decode |
-| `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
+| `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
+| `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | The same engine with decode NPU graphs |
+| `attn_tp2_graph_mixed` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --enable-mixed-batch` | Experimental mixed prefill/decode, graph replay only for pure decode |
+| `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
 
 The `dp2_tp1` router uses the `cache_aware` policy. The engines publish no KV
 events for a hybrid model, so the router routes by a text radix tree of its own
@@ -85,7 +98,10 @@ set `QWEN_PORT` to a free port for the launcher; the readiness probe and
 EvalScope client use the same port.
 
 Activate the TokenSpeed NPU environment and pick two free chips of one card
-(the host is shared; check `npu-smi info` first):
+(the host is shared; check `npu-smi info` first). A TP=2 engine refuses to start when
+one chip has less than 90% of the other's free memory; before each TP=2 config
+`check_chip_memory.py` waits up to 120 s for the two chips to balance (within
+92%) and otherwise stops with each chip's free memory:
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1
@@ -94,7 +110,23 @@ bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh attn_tp2_ampl
 ```
 
 Configs are `<layout>_<profile>`, e.g. `attn_tp2_ample`,
-`attn_tp2_graph_ample` or `dp2_tp1_tight`.
+`attn_tp2_graph_ample` or `dp2_tp1_tight`. A leading `--c8-only` replays only
+concurrency 8 on conversations 16–31, the same conversations as the full
+sweep's concurrency-8 level, so its results compare with that row.
+
+### Cache experiments E1–E4
+
+At concurrency 8 the `tight` profile loses most prefix hits (6% against 87% for
+`ample`). E1–E4 each change one setting of `attn_tp2_tight` to find out why:
+
+```bash
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh --c8-only \
+    attn_tp2_tight attn_tp2_tightl2 attn_tp2_tightseq6 attn_tp2_tight192 \
+    attn_tp2_tightjitter attn_tp2_amplejitter
+```
+
+Each config restarts the server, so a run includes one servicer warm-up per
+config. `configs.txt` in the output directory records each config's settings.
 
 `tokenspeed/compare_execution.py` checks that graph decode generates the same
 greedy tokens as eager: run it once per `--execution` with the same
@@ -151,7 +183,7 @@ To replay against a server you started yourself with `configs/attn_tp2.sh`:
 BENCH_DIR="$PWD/test/agentic_benchmark/Qwen3.5-4B/tokenspeed"
 SWEEP_DIR=$(mktemp -d "$BENCH_DIR/outputs/manual_XXXXXX")
 bash "$BENCH_DIR/run_benchmark.sh" "$BENCH_DIR/.venv-evalscope/bin/evalscope" \
-    "$BENCH_DIR/data/agentic_dataset.json" "$SWEEP_DIR" attn_tp2_ample
+    "$BENCH_DIR/data/agentic_dataset.json" "$SWEEP_DIR" attn_tp2_ample full none
 python3 "$BENCH_DIR/collect_outputs.py" "$SWEEP_DIR" \
     --configs attn_tp2_ample --expected-concurrencies 1 2 4 8
 ```

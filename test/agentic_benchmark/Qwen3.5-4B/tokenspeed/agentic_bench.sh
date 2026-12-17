@@ -20,34 +20,51 @@
 # SOFTWARE.
 
 
-# Usage: agentic_bench.sh CONFIG...
+# Usage: agentic_bench.sh [--c8-only] CONFIG...
 #   CONFIG: <layout>_<profile>, layout attn_tp2 (one eager TP=2 engine),
 #   attn_tp2_graph (decode NPU graphs), attn_tp2_graph_mixed or dp2_tp1 (two eager
-#   TP=1 engines behind a cache-aware router), profile ample or tight;
-#   e.g. attn_tp2_ample attn_tp2_graph_ample.
+#   TP=1 engines behind a cache-aware router), profile one of profiles.sh
+#   (ample, tight, or the cache experiments tightl2, tightseq6, tight192,
+#   tightjitter, amplejitter); e.g. attn_tp2_ample attn_tp2_tightl2.
+#   --c8-only replays only concurrency 8 (conversations 16-31, the same ones
+#   as the full sweep's concurrency-8 level) instead of 1, 2, 4 and 8.
 # Prepares assets, then per config: start the server, replay, stop it.
 set -euo pipefail
 
-USAGE="Usage: bash $0 CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,attn_tp2_graph_mixed,dp2_tp1}_{ample,tight})"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/model_config.sh"
+source "${SCRIPT_DIR}/profiles.sh"
+USAGE="Usage: bash $0 [--c8-only] CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,attn_tp2_graph_mixed,dp2_tp1}_{${QWEN_PROFILES// /,}})"
+SWEEP=full
+EXPECTED_CONCURRENCIES=(1 2 4 8)
+if [[ "${1:-}" == --c8-only ]]; then
+    SWEEP=c8
+    EXPECTED_CONCURRENCIES=(8)
+    shift
+fi
 if (( $# == 0 )); then
     echo "$USAGE" >&2
     exit 2
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/model_config.sh"
 CONFIGS=("$@")
 TOTAL_TOKENS=()
+MAX_NUM_SEQS=()
+HOST_CACHES=()
+REQUEST_RATES=()
 for CONFIG in "${CONFIGS[@]}"; do
     case "${CONFIG%_*}" in
         attn_tp2 | attn_tp2_graph | attn_tp2_graph_mixed | dp2_tp1) ;;
         *) echo "Unknown layout in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
     esac
-    case "${CONFIG##*_}" in
-        ample) TOTAL_TOKENS+=("$QWEN_AMPLE_TOTAL_TOKENS") ;;
-        tight) TOTAL_TOKENS+=("$QWEN_TIGHT_TOTAL_TOKENS") ;;
-        *) echo "Unknown profile in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
-    esac
+    if ! qwen_profile "${CONFIG##*_}"; then
+        echo "Unknown profile in ${CONFIG}. ${USAGE}" >&2
+        exit 2
+    fi
+    TOTAL_TOKENS+=("$QWEN_PROFILE_TOTAL_TOKENS")
+    MAX_NUM_SEQS+=("$QWEN_PROFILE_MAX_NUM_SEQS")
+    HOST_CACHES+=("$QWEN_PROFILE_HOST_CACHE")
+    REQUEST_RATES+=("$QWEN_PROFILE_REQUEST_RATE")
 done
 for COMMAND in curl setsid; do
     if ! command -v "$COMMAND" > /dev/null; then
@@ -100,18 +117,24 @@ echo "Sweep outputs: ${SWEEP_DIR}"
 for INDEX in "${!CONFIGS[@]}"; do
     CONFIG=${CONFIGS[$INDEX]}
     SERVER_LOG="${SWEEP_DIR}/${CONFIG}.server.log"
-    echo "=== ${CONFIG} (--max-total-tokens ${TOTAL_TOKENS[$INDEX]}) ==="
+    SERVER_ARGS=("${TOTAL_TOKENS[$INDEX]}" "${MAX_NUM_SEQS[$INDEX]}" "${HOST_CACHES[$INDEX]}")
+    echo "=== ${CONFIG} (--max-total-tokens ${TOTAL_TOKENS[$INDEX]}," \
+        "--max-num-seqs ${MAX_NUM_SEQS[$INDEX]}, host cache ${HOST_CACHES[$INDEX]}," \
+        "request rate ${REQUEST_RATES[$INDEX]}, sweep ${SWEEP}) ===" | tee -a "${SWEEP_DIR}/configs.txt"
     if [[ "$CONFIG" == dp2_tp1_* ]]; then
-        setsid bash "${SCRIPT_DIR}/configs/dp2_tp1.sh" "${TOTAL_TOKENS[$INDEX]}" \
+        setsid bash "${SCRIPT_DIR}/configs/dp2_tp1.sh" "${SERVER_ARGS[@]}" \
             "${SWEEP_DIR}/${CONFIG}" > "$SERVER_LOG" 2>&1 &
     else
+        # A TP=2 engine refuses unbalanced chips; this also lets the previous
+        # config's server release its memory first.
+        python3 "${SCRIPT_DIR}/check_chip_memory.py" --timeout-s 120
         LAYOUT=${CONFIG%_*}
         EXTRA_FLAGS=()
         if [[ "$LAYOUT" == attn_tp2_graph_mixed ]]; then
             LAYOUT=attn_tp2_graph
             EXTRA_FLAGS=(--enable-mixed-batch)
         fi
-        setsid bash "${SCRIPT_DIR}/configs/${LAYOUT}.sh" "${TOTAL_TOKENS[$INDEX]}" "${EXTRA_FLAGS[@]}" \
+        setsid bash "${SCRIPT_DIR}/configs/${LAYOUT}.sh" "${SERVER_ARGS[@]}" "${EXTRA_FLAGS[@]}" \
             > "$SERVER_LOG" 2>&1 &
     fi
     SERVER_PID=$!
@@ -134,7 +157,7 @@ for INDEX in "${!CONFIGS[@]}"; do
     bash "${SCRIPT_DIR}/run_benchmark.sh" \
         "${SCRIPT_DIR}/.venv-evalscope/bin/evalscope" \
         "${SCRIPT_DIR}/data/agentic_dataset.json" \
-        "$SWEEP_DIR" "$CONFIG"
+        "$SWEEP_DIR" "$CONFIG" "$SWEEP" "${REQUEST_RATES[$INDEX]}"
     stop_server
     if [[ "$CONFIG" == dp2_tp1_* ]]; then
         # Requests each replica finished (warmup included): the router's split.
@@ -148,5 +171,5 @@ for INDEX in "${!CONFIGS[@]}"; do
 done
 
 python3 "${SCRIPT_DIR}/collect_outputs.py" "$SWEEP_DIR" \
-    --configs "${CONFIGS[@]}" --expected-concurrencies 1 2 4 8
+    --configs "${CONFIGS[@]}" --expected-concurrencies "${EXPECTED_CONCURRENCIES[@]}"
 cat "${SWEEP_DIR}/summary.csv"

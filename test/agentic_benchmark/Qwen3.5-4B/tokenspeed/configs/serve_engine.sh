@@ -20,27 +20,36 @@
 # SOFTWARE.
 
 
-# Usage: serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS PORT [extra flags...]
+# Usage: serve_engine.sh TP EXECUTION MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE PORT [extra flags...]
 # One ts serve instance of Qwen3.5-4B in BF16. EXECUTION is eager (the path
 # validated by examples/homework1-4) or graph (decode replays NPU graphs
 # captured for batch sizes 1, 2, 4 and 8, padding the others; prefill stays
-# eager). ASCEND_RT_VISIBLE_DEVICES must name exactly TP chips. `ts serve` also
-# binds PORT + 1 for its control server.
+# eager). HOST_CACHE is off (Device prefix cache only) or on (Host L2 KVStore
+# at twice the Device pool, the direct IO path of examples/homework3).
+# ASCEND_RT_VISIBLE_DEVICES must name exactly TP chips. `ts serve` also binds
+# PORT + 1 for its control server.
 set -euo pipefail
 
-if (( $# < 4 )); then
-    echo "Usage: bash $0 TP EXECUTION MAX_TOTAL_TOKENS PORT [extra flags...]" >&2
+if (( $# < 6 )); then
+    echo "Usage: bash $0 TP EXECUTION MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE PORT [extra flags...]" >&2
     exit 2
 fi
 TP=$1
 EXECUTION=$2
 MAX_TOTAL_TOKENS=$3
-PORT=$4
-shift 4
+MAX_NUM_SEQS=$4
+HOST_CACHE=$5
+PORT=$6
+shift 6
 case "$EXECUTION" in
     eager) EXECUTION_FLAGS=(--enforce-eager) ;;
     graph) EXECUTION_FLAGS=(--cudagraph-capture-sizes 1 2 4 8 --max-cudagraph-capture-size 8) ;;
     *) echo "EXECUTION must be eager or graph, got: ${EXECUTION}" >&2; exit 2 ;;
+esac
+case "$HOST_CACHE" in
+    off) HOST_CACHE_FLAGS=(--disable-kvstore) ;;
+    on) HOST_CACHE_FLAGS=(--kvstore-ratio 2 --kvstore-io-backend direct) ;;
+    *) echo "HOST_CACHE must be off or on, got: ${HOST_CACHE}" >&2; exit 2 ;;
 esac
 
 CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,12 +82,12 @@ exec python3 -m tokenspeed.cli serve \
     "${EXECUTION_FLAGS[@]}" \
     --disable-autotune \
     --max-model-len "$QWEN_MAX_MODEL_LEN" \
-    --max-num-seqs 8 \
+    --max-num-seqs "$MAX_NUM_SEQS" \
     --max-total-tokens "$MAX_TOTAL_TOKENS" \
     --chunked-prefill-size 2048 \
     --prefix-granularity 128 \
     --enable-prefix-caching \
-    --disable-kvstore \
+    "${HOST_CACHE_FLAGS[@]}" \
     --seed 42 \
     --health-check-timeout-secs 300 \
     --host 127.0.0.1 \
