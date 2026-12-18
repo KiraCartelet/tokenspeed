@@ -484,6 +484,76 @@ def _tiny_linear_attn():
     )
 
 
+def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields() -> None:
+    layers = (LINEAR_ATTENTION, LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION) * 8
+    config = AttnConfig(
+        components=(
+            MHAConfig(
+                backend_name="fa2",
+                num_attention_heads=16,
+                num_kv_heads=4,
+                head_dim=256,
+                attn_tp_size=2,
+                cache_layer_types=layers,
+            ),
+            LinearAttnConfig(
+                num_k_heads=16,
+                num_v_heads=32,
+                head_k_dim=128,
+                head_v_dim=128,
+                conv_kernel_size=4,
+                layer_ids=tuple(
+                    i for i, label in enumerate(layers) if label == LINEAR_ATTENTION
+                ),
+                tp_size=2,
+            ),
+        ),
+        **_model_wide_kwargs(prefix_granularity=128),
+    )
+    setup = prepare_cache_setup(
+        family="qwen_gdn",
+        server_args=SimpleNamespace(
+            prefix_granularity=128,
+            max_total_tokens=None,
+            speculative_num_draft_tokens=0,
+            speculative_eagle_topk=1,
+        ),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(text_config=SimpleNamespace())
+        ),
+        attn_config=config,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=4 * 16 * 1024**2,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    plan = setup.spec.memory_plan
+    assert plan.lcm_block_bytes == 16 * 1024**2
+    assert {g.group_id: g.cache_blocks_per_lcm_block for g in plan.groups} == {
+        FULL_ATTENTION: 8,
+        "linear_attention_0": 1,
+        "linear_attention_1": 1,
+    }
+    # Use the first two parents for the checkpoint and the third for KV.
+    # Writing through the actual views also checks the shared conv offsets.
+    pool = _pool_over_new_arena(setup.spec, config, num_layers=len(layers))
+    rows = []
+    for layer, group in pool.state_group_by_layer.items():
+        parent = 1 if group == "linear_attention_0" else 2
+        conv, ssm = pool.get_state_buffers(layer)
+        rows.extend((conv[parent], ssm[parent]))
+    assert len(rows) == 48
+    for i, row in enumerate(rows, 1):
+        row.fill_(i)
+    for field in plan.fields:
+        if field.group_id == FULL_ATTENTION:
+            pool.arena.field(field.field_id)[17 * 128 : 25 * 128].fill_(-1)
+    for i, row in enumerate(rows, 1):
+        assert torch.all(row == i)
+
+
 def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),

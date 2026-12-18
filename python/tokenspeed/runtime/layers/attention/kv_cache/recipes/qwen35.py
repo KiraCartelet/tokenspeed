@@ -71,7 +71,41 @@ class QwenGDNRecipe(CacheRecipe):
         return self.target_layer_types + (FULL_ATTENTION,) * self.num_draft_layers
 
     @cached_property
+    def _pair_state_runs(self) -> bool:
+        # Two runs have six state layers and four K/V planes. Each of two
+        # state groups can place three SSM rows and share the fourth plane
+        # between their three strided convolution windows.
+        layers = self.target_layer_types
+        pair = (
+            LINEAR_ATTENTION,
+            LINEAR_ATTENTION,
+            LINEAR_ATTENTION,
+            FULL_ATTENTION,
+        ) * 2
+        if (
+            self.family != "qwen_gdn"
+            or self.num_draft_layers
+            or not layers
+            or layers != pair * (len(layers) // len(pair))
+        ):
+            return False
+        conv, conv_dtype, ssm, ssm_dtype = self._state_shapes
+        row_bytes = math.prod(ssm) * cache_dtype_bytes(ssm_dtype)
+        page_bytes = (
+            math.prod(self._kv_shape) * self.attn_config.kv_cache_dtype.itemsize
+        )
+        return (
+            row_bytes % page_bytes == 0
+            and 3 * math.prod(conv) * cache_dtype_bytes(conv_dtype) <= row_bytes
+        )
+
+    @cached_property
     def group_ids(self) -> tuple[str, ...]:
+        if self._pair_state_runs:
+            return tuple(
+                f"{label}_{(i // 4) % 2}" if label == LINEAR_ATTENTION else label
+                for i, label in enumerate(self.target_layer_types)
+            )
         # Recurrent state splits into its own groups; draft layers land in the
         # target's full-attention group.
         return (
@@ -143,16 +177,23 @@ class QwenGDNRecipe(CacheRecipe):
             return self._draft_fields(layer_id, occurrence)
         if self.layer_types[layer_id] == LINEAR_ATTENTION:
             conv_shape, conv_dtype, ssm_shape, ssm_dtype = self._state_shapes
+            if self._pair_state_runs:
+                pair, position = divmod(occurrence, 3)
+                ssm_plane = f"unit.{2 * pair + position // 2}.{'ab'[position % 2]}"
+                conv_plane = f"unit.{2 * pair + 1}.b"
+            else:
+                ssm_plane = f"unit.{occurrence}.a"
+                conv_plane = f"unit.{occurrence}.b"
             return (
                 CacheFieldSpec(
                     f"layer.{layer_id}.ssm",
-                    f"unit.{occurrence}.a",
+                    ssm_plane,
                     ssm_shape,
                     ssm_dtype,
                 ),
                 CacheFieldSpec(
                     f"layer.{layer_id}.conv",
-                    f"unit.{occurrence}.b",
+                    conv_plane,
                     conv_shape,
                     conv_dtype,
                     exact_page_stride=False,

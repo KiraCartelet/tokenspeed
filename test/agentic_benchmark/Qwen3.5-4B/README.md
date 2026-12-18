@@ -54,7 +54,10 @@ Profiles (`tokenspeed/profiles.sh`) select the cache pool, sequence limit, Host
 cache and client pacing. The pool is cut into 1,024-token LCM blocks; besides
 KV, each running request and each cached prefix boundary holds whole blocks for
 the GDN recurrent state of the 24 linear attention layers, so capacity is
-smaller than the token count suggests:
+smaller than the token count suggests. With this TP=2 BF16 model and FP32
+recurrent state, one checkpoint uses two 16 MiB parents per rank. Each
+parent holds 12 layers. The earlier three-group layout required 48 MiB
+per checkpoint. Both layouts pack eight KV pages per parent.
 
 | Profile | Tokens (blocks) | Max seqs | Host cache | Turn gap | Purpose |
 | --- | --- | --- | --- | --- | --- |
@@ -116,8 +119,9 @@ sweep's concurrency-8 level, so its results compare with that row.
 
 ### Cache experiments E1–E4
 
-At concurrency 8 the `tight` profile loses most prefix hits (6% against 87% for
-`ample`). E1–E4 each change one setting of `attn_tp2_tight` to find out why:
+At concurrency 8, E1–E4 vary one setting of `attn_tp2_tight` at a time.
+Compare runs with the same state layout, warm-up setting and scheduler.
+The server log's `Cache profile` line lists the active groups.
 
 ```bash
 bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh --c8-only \
