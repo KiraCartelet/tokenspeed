@@ -703,6 +703,18 @@ Its responsibilities:
   mid-page never leaves a half-fetched prefix page — and the request waits in
   `fsm::Prefetching` for the fill (see `scheduler.md` §1) before it is admitted
   as an ordinary Host hit.
+  The Device boundary describes where execution can resume. Within a
+  longer Host extension, individual rows can still be resident on Device.
+  For example, a missing recurrent checkpoint can shorten the Device match
+  while all its KV pages remain. Admission checks the exact group keys for
+  the required Host rows, protects matching Device locations in the shadow
+  plan and charges only missing rows to the transfer buckets. This also
+  covers surviving pages after a gap. It never fills a matcher hole or
+  changes a resume boundary. If the protected rows prevent repacking
+  scattered children into fewer parents, the planner retries with fresh
+  destinations. Only a successful plan touches either index. It refreshes
+  the Host hits as usual, claims the resident Device rows and issues
+  transfers for the remaining rows.
   `ProbeDecodeDevicePrefix` is the PD-decode variant: local history
   pages are reused while final-state groups are restored from the remote
   endpoint snapshot.

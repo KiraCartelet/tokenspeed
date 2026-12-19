@@ -137,8 +137,8 @@ public:
 
         std::vector<std::vector<CacheKey>> group_keys;
         Tier device;
-        // Entries the Host tier holds beyond the Device hit. Admission loads
-        // these; nothing an admission touches can miss.
+        // Entries the Host tier holds beyond the Device boundary. Admission
+        // can claim individual Device copies within this extension.
         Tier host;
         // L3 only: the prefix the storage shadow (keys known to exist in the
         // remote store) extends beyond the Host hit, matched by the same
@@ -153,8 +153,8 @@ public:
         // Longer prefix-closed coverage worth materializing for non-closed groups.
         std::int32_t promotion_boundary_tokens{0};
         std::uint64_t access_epoch{0};
-        // Host L2 -> Device copies: an admission's Host prefix hits (unkeyed;
-        // their Device destinations are published at admission), or a
+        // Host L2 -> Device copies: missing rows of a Host prefix extension
+        // (unkeyed, destinations published at admission), or a
         // restore's published slots (keyed, re-published at the ACK).
         std::vector<BlockTransfer> load_pairs;
         // Restore only: snapshot pool -> Device copies of the private slots.

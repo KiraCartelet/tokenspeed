@@ -39,6 +39,9 @@ namespace {
 
 struct AdmissionPlan {
     CacheCoordinator::PrefixProbe prefix;
+    // Device copies of individual hits in the Host extension, relative to
+    // the Device boundary. The probe itself remains valid for retries.
+    std::vector<GroupPrefixProbe> resident;
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> victims;
 };
 
@@ -58,7 +61,8 @@ public:
                      std::optional<std::int32_t> num_computed_tokens, const CacheCoordinator::PrefixProbe& prefix,
                      std::span<const PlannedShape> shapes,
                      std::span<const std::pair<std::uint32_t, CacheBlockLocation>> claimed,
-                     std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& victims)
+                     std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& victims,
+                     std::span<GroupPrefixProbe> resident)
         : groups_{groups},
           geometry_{geometry},
           pool_{pool},
@@ -69,6 +73,7 @@ public:
           shapes_{shapes},
           claimed_{claimed},
           victims_{victims},
+          resident_{resident},
           local_free_slots_by_bucket_(groups.size()),
           shape_need_(groups.size()),
           blocks_needed_(groups.size()) {}
@@ -160,9 +165,8 @@ private:
             _assert(demand.table != nullptr, "group demand requires a block table");
             const auto buckets = static_cast<std::size_t>(groups_[i].Allocator().ShardCount());
             if (shapes_.empty()) {
-                // An admission grows the live table densely; each Host hit
-                // lands on a fresh Device destination in the Host block's own
-                // bucket, exactly like a restored slot.
+                // Dense growth can use any bucket. Only missing rows in a
+                // Host extension need a fresh, bucket-matched destination.
                 blocks_needed_[i] = geometry_[i].BlocksNeededFor(*demand.table, demand);
                 shape_need_[i].assign(buckets, 0);
                 if (!prefix_.host.per_group.empty()) {
@@ -193,7 +197,7 @@ private:
     // the copy's two ends have one owner under page-cyclic sharding. A hit
     // with no Host block yet (an L3 prefetch, replicated groups only) takes
     // bucket 0, where its block will be allocated.
-    void collectHostHitBuckets(std::size_t group_index, std::vector<std::int64_t>& need) const {
+    void collectHostHitBuckets(std::size_t group_index, std::vector<std::int64_t>& need) {
         _assert(host_pool_ != nullptr, "Host prefix hits require a Host pool");
         const GroupPrefixProbe& probe = prefix_.host.per_group[group_index];
         const std::span<const CacheKey> keys = prefix_.group_keys[group_index];
@@ -205,6 +209,20 @@ private:
             }
             const std::size_t key_index = static_cast<std::size_t>(floor_pages) + hit_index;
             _assert(key_index < keys.size(), "host prefix hit is outside the probed key range");
+            // A missing checkpoint can shorten the Device match even though
+            // some or all of its history is still resident. Protect it before
+            // selecting victims, without pinning or touching it during planning.
+            if (!resident_.empty()) {
+                if (auto block = groups_[group_index].Index().Find(pool_, keys[key_index])) {
+                    auto& hits = resident_[group_index].hits;
+                    if (hits.empty()) {
+                        hits.resize(probe.hits.size());
+                    }
+                    hits[hit_index] = 1;
+                    protected_locations_.insert(block->Location());
+                    continue;
+                }
+            }
             const CacheBlockRef host_block = groups_[group_index].Index().Find(*host_pool_, keys[key_index]);
             const std::int32_t bucket = host_block ? allocator.BucketOf(host_block->Location()) : 0;
             ++need[static_cast<std::size_t>(bucket)];
@@ -424,6 +442,7 @@ private:
     // from eviction like the probe's prefix hits.
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> claimed_;
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& victims_;
+    std::span<GroupPrefixProbe> resident_;
     std::unordered_map<std::int32_t, std::int32_t> remaining_occupied_;
     // Per group: holes per bucket in bound parents, the bucket-constrained
     // blocks a restore rebuilds, and the dense blocks wanted in any bucket.
@@ -449,12 +468,28 @@ std::optional<AdmissionPlan> planAdmission(const std::vector<CacheGroup>& groups
     _assert(demands.size() == groups.size(), "demands/groups size mismatch");
 
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> victims;
-    AdmissionPlanner planner{groups, geometry, pool,    host_pool, demands, num_computed_tokens,
-                             prefix, shapes,   claimed, victims};
-    if (!planner.Plan()) {
-        return std::nullopt;
+    std::vector<GroupPrefixProbe> resident;
+    if (prefix.host.num_common_tokens > prefix.device.num_common_tokens) {
+        resident.resize(groups.size());
     }
-    return AdmissionPlan{.prefix = std::move(prefix), .victims = std::move(victims)};
+    const auto fits = [&] {
+        AdmissionPlanner planner{groups, geometry, pool,    host_pool, demands, num_computed_tokens,
+                                 prefix, shapes,   claimed, victims,   resident};
+        return planner.Plan();
+    };
+    if (!fits()) {
+        // Scattered hits can tie up parents needed by another group. A
+        // fresh packed placement can still fit. Retry without the optional
+        // claims before declaring the request blocked.
+        if (std::ranges::none_of(resident, [](const auto& group) { return !group.hits.empty(); })) {
+            return std::nullopt;
+        }
+        resident.clear();
+        if (!fits()) {
+            return std::nullopt;
+        }
+    }
+    return AdmissionPlan{.prefix = std::move(prefix), .resident = std::move(resident), .victims = std::move(victims)};
 }
 
 }  // namespace
@@ -517,6 +552,14 @@ std::optional<CacheCoordinator::AdmissionResult> CacheCoordinator::Admit(
     }
     const std::uint64_t access_epoch = request_access_epoch.has_value() ? *request_access_epoch : ++next_access_epoch_;
     const std::int32_t promotion_boundary_tokens = PromotionBoundaryTokens(plan.prefix);
+    std::vector<PrefixMatch> resident(plan.resident.size());
+    for (std::size_t i = 0; i < plan.resident.size(); ++i) {
+        if (!plan.resident[i].hits.empty()) {
+            const auto floor = plan.prefix.device.num_common_tokens / geometry_[i].BlockGranularity();
+            resident[i] = groups_[i].Index().AcquireMatched(pool_, plan.prefix.group_keys[i], floor, plan.resident[i],
+                                                            access_epoch);
+        }
+    }
     AcquiredPrefix acquired_prefix = acquirePrefix(std::move(plan.prefix), access_epoch);
     AdmissionResult result{
         .device_prefix_tokens = acquired_prefix.device.num_common_tokens,
@@ -561,7 +604,8 @@ std::optional<CacheCoordinator::AdmissionResult> CacheCoordinator::Admit(
         const GroupDemand& demand = demands[i];
         if (!acquired_prefix.host.per_group.empty() && !acquired_prefix.host.per_group[i].blocks.empty()) {
             groups_[i].Allocator().AppendHostExtension(
-                pool_, *demand.table, std::move(acquired_prefix.host.per_group[i].blocks), result.load_pairs);
+                pool_, *demand.table, std::move(acquired_prefix.host.per_group[i].blocks),
+                resident.empty() ? PrefixMatch{} : std::move(resident[i]), result.load_pairs);
         }
         const std::int32_t first_new_block = demand.table->NumBlocks();
         const bool acquired =
