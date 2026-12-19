@@ -446,7 +446,7 @@ def zero_byte_ranges(backing: torch.Tensor, ranges: list[tuple[int, int]]) -> No
     )
 
 
-@triton.jit(do_not_specialize=["num_fields"])
+@triton.jit(do_not_specialize=["num_fields", "num_ranges"])
 def _zero_page_fields_kernel(
     backing_ptr,
     pages_ptr,
@@ -454,22 +454,23 @@ def _zero_page_fields_kernel(
     # Runtime: the field count follows the cache group and the page count the
     # batch; neither may specialize the binary.
     num_fields,
+    num_ranges,
     BLOCK_SIZE: tl.constexpr,
 ):
-    entry = tl.program_id(0)
-    page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
-    field = fields_ptr + (entry % num_fields) * 3
-    range_offset = tl.load(field) + page * tl.load(field + 1)
-    range_size = tl.load(field + 2)
-    for start in range(
-        tl.program_id(1) * BLOCK_SIZE, range_size, tl.num_programs(1) * BLOCK_SIZE
-    ):
-        byte_offsets = start + tl.arange(0, BLOCK_SIZE)
-        tl.store(
-            backing_ptr + range_offset + byte_offsets,
-            0,
-            mask=byte_offsets < range_size,
-        )
+    for entry in range(tl.program_id(0), num_ranges, tl.num_programs(0)):
+        page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
+        field = fields_ptr + (entry % num_fields) * 3
+        range_offset = tl.load(field) + page * tl.load(field + 1)
+        range_size = tl.load(field + 2)
+        for start in range(
+            tl.program_id(1) * BLOCK_SIZE, range_size, tl.num_programs(1) * BLOCK_SIZE
+        ):
+            byte_offsets = start + tl.arange(0, BLOCK_SIZE)
+            tl.store(
+                backing_ptr + range_offset + byte_offsets,
+                0,
+                mask=byte_offsets < range_size,
+            )
 
 
 def zero_page_fields(
@@ -487,6 +488,10 @@ def zero_page_fields(
     need the largest page id on the host, so the caller must guarantee that
     every ``offset + page * stride + size`` lies within ``backing`` (the cache
     arena asserts this once per field when it builds the table).
+
+    On Ascend the product of grid dimensions must fit in 65,535 programs.
+    The kernel strides over both page-field pairs and tiles, so the cap
+    does not truncate large cache restores.
 
     Args:
         backing: Contiguous uint8 cache allocation.
@@ -517,15 +522,20 @@ def zero_page_fields(
     # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
     # large ones wide enough to occupy the device.
     tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
-    grid = (
-        num_ranges,
-        min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
-    )
+    tiles = min(tiles_per_range, triton.cdiv(max_field_bytes, block_size))
+    entries = num_ranges
+    if backing.device.type == "npu":
+        # Ascend flattens both grid axes into a single 16-bit coreDim.
+        # Preserve page parallelism first. Both axes stride over excess work.
+        entries = min(entries, 65535)
+        tiles = min(tiles, 65535 // entries)
+    grid = (entries, tiles)
     _zero_page_fields_kernel[grid](
         backing,
         pages,
         fields,
         fields.shape[0],
+        num_ranges,
         BLOCK_SIZE=block_size,
         num_warps=4,
     )

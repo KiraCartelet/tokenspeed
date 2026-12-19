@@ -28,6 +28,26 @@ from tokenspeed_kernel.ops.kvcache.host_transfer import (
     build_host_transfer_geometry,
     transfer_cache_blocks,
 )
+from tokenspeed_kernel.ops.kvcache.triton import zero_page_fields
+
+
+@pytest.mark.parametrize("pages, fields, size", [(68, 32, 32769), (2049, 32, 7)])
+def test_zero_page_fields_large_grid(pages, fields, size):
+    # 27B TP2 can request 68 pages x 32 KV fields x 32 tiles = 69632
+    # programs. The second case exceeds the launch limit even at one tile.
+    stride = (size + 31) // 16 * 16
+    shape = (pages + 2, fields, stride)
+    backing = torch.full(shape, 173, dtype=torch.uint8, device="npu")
+    table = torch.tensor(
+        [(i * stride, fields * stride, size) for i in range(fields)],
+        device="npu",
+        dtype=torch.int64,
+    )
+    ids = torch.arange(1, pages + 1, dtype=torch.int32, device="npu")
+    zero_page_fields(backing.view(-1), ids, table, max_field_bytes=size)
+    expected = torch.full(shape, 173, dtype=torch.uint8)
+    expected[1:-1, :, :size] = 0
+    assert torch.equal(backing.cpu(), expected)
 
 
 @pytest.mark.parametrize("backend", ["auto", "dma"])
