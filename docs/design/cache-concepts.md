@@ -265,11 +265,21 @@ fresh staging buffer per call, so preparing the next forward cannot overwrite
 an upload still in flight. Checkpoint writers widen page IDs to int64 before
 multiplying by pool strides; an int32 page ID can address an element offset
 beyond the int32 range. Decode has no such batch
-and does not compute checkpoint indices. Recurrent execution partitions the
-batch into a body scan and a tail scan when an internal checkpoint is needed.
-Otherwise the ordinary prefill scan runs once. `_run_prefill_recurrent` owns
-both cases and always returns outputs and final states; its caller writes the
-final states to the continuation blocks. Target verification remains separate.
+and does not compute checkpoint indices.
+
+`_run_prefill_recurrent` returns outputs and final states. Its caller writes
+the final states to the continuation blocks. Target verification stays separate.
+Without an internal checkpoint the ordinary prefill scan runs once.
+
+For compact Ascend GDN batches with dense FP32 state rows, one scan consumes
+tokens in their original order. Differences between adjacent cumulative body
+lengths give each request's split within its own input. At an internal split
+the scan writes the FP32 tile directly to the assigned checkpoint block and
+continues from that tile. A negative destination suppresses the store.
+No cache block is allocated by the scan. The scheduler's publication rules
+and the continuation writer are unchanged.
+
+Other checkpoint batches use separate body and tail scans.
 Every request in a checkpoint
 batch participates in the body: rows crossing a checkpoint stop at that
 boundary, while other rows run to completion. In the ordinary compact path,

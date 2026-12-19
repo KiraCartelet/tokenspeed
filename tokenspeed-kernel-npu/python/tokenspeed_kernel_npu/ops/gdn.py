@@ -35,6 +35,11 @@ def _prefill_scan(
     Bounds,
     Out,
     Final,
+    BodyBounds,
+    Pages,
+    Pool,
+    PAGE_STRIDE: tl.constexpr,
+    CHECKPOINT: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     DK: tl.constexpr,
@@ -58,23 +63,40 @@ def _prefill_scan(
     state = tl.load(Initial + offsets, valid, other=0).to(tl.float32)
     start = tl.load(Bounds + seq)
     end = tl.load(Bounds + seq + 1)
-    for t in range(start, end):
-        qk_offsets = (t * H + kh) * DK + cols
-        q = tl.load(Q + qk_offsets, cols < DK, other=0).to(tl.float32)
-        k = tl.load(K + qk_offsets, cols < DK, other=0).to(tl.float32)
-        if NORMALIZE:
-            q = q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)
-            k = k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)
-        q = q * SCALE
-        gate_offset = t * HV + vh
-        v_offsets = gate_offset * DV + rows
-        v = tl.load(V + v_offsets, rows < DV, other=0).to(tl.float32)
-        decay = tl.exp(tl.load(G + gate_offset).to(tl.float32))
-        gate = tl.load(Beta + gate_offset).to(tl.float32)
-        state = state * decay
-        delta = (v - tl.sum(state * k[None, :], 1)) * gate
-        state = state + delta[:, None] * k[None, :]
-        tl.store(Out + v_offsets, tl.sum(state * q[None, :], 1), rows < DV)
+    split = end
+    if CHECKPOINT:
+        length = tl.load(BodyBounds + seq + 1) - tl.load(BodyBounds + seq)
+        split = tl.minimum(end, start + tl.maximum(length, 0))
+    # Keep the FP32 tile live across the prefix boundary. The tail needs
+    # neither an intermediate state reload nor a second packed token array.
+    for part in tl.static_range(2 if CHECKPOINT else 1):
+        lo = start if part == 0 else split
+        hi = split if part == 0 else end
+        for t in range(lo, hi):
+            qk_offsets = (t * H + kh) * DK + cols
+            q = tl.load(Q + qk_offsets, cols < DK, other=0).to(tl.float32)
+            k = tl.load(K + qk_offsets, cols < DK, other=0).to(tl.float32)
+            if NORMALIZE:
+                q = q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)
+                k = k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)
+            q = q * SCALE
+            gate_offset = t * HV + vh
+            v_offsets = gate_offset * DV + rows
+            v = tl.load(V + v_offsets, rows < DV, other=0).to(tl.float32)
+            decay = tl.exp(tl.load(G + gate_offset).to(tl.float32))
+            gate = tl.load(Beta + gate_offset).to(tl.float32)
+            state = state * decay
+            delta = (v - tl.sum(state * k[None, :], 1)) * gate
+            state = state + delta[:, None] * k[None, :]
+            tl.store(Out + v_offsets, tl.sum(state * q[None, :], 1), rows < DV)
+        if CHECKPOINT and part == 0:
+            page = tl.load(Pages + seq).to(tl.int64)
+            local = (vh * DV + rows[:, None]) * DK + cols[None, :]
+            tl.store(
+                Pool + page * PAGE_STRIDE + local,
+                state,
+                valid & (page >= 0) & (split > start) & (split < end),
+            )
     if STORE_FINAL:
         tl.store(Final + offsets, state, valid)
 
@@ -91,6 +113,7 @@ def gdn_prefill(
     cu_seqlens: torch.Tensor,
     qk_l2norm: bool,
     output_final_state: bool,
+    checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Scan packed sequences and return outputs and optional final K-last states.
 
@@ -99,6 +122,8 @@ def gdn_prefill(
     [sequences, value_heads, value_dim, key_dim]. Device cu_seqlens partitions
     tokens; empty sequences preserve their initial state. Scale=None means
     key_dim**-0.5. The initial states are never modified.
+    Optional checkpoint contains cumulative body lengths, one destination
+    per sequence (negative skips), and the strided FP32 state pool.
     """
     _, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[-2:]
@@ -122,6 +147,21 @@ def gdn_prefill(
     # For the 4B TP2 geometry, reuse each Q/K and gate load across 64
     # value rows. Keep the smaller working set for other head geometries.
     bv = 64 if (heads, value_heads, key_dim, value_dim) == (8, 16, 128, 128) else 16
+    body, pages, pool = (cu_seqlens, cu_seqlens, initial_state)
+    if checkpoint is not None:
+        body, pages, pool = checkpoint
+        if (
+            any(t.device != q.device for t in checkpoint)
+            or body.dtype not in (torch.int32, torch.int64)
+            or pages.dtype not in (torch.int32, torch.int64)
+            or body.shape != cu_seqlens.shape
+            or pages.shape != (sequences,)
+            or pool.shape[1:] != initial_state.shape[1:]
+            or pool.dtype != torch.float32
+            or initial_state.dtype != torch.float32
+            or not pool[0].is_contiguous()
+        ):
+            raise ValueError("Invalid GDN checkpoint bounds, destinations or pool")
     _prefill_scan[(triton.cdiv(value_dim, bv), value_heads, sequences)](
         q.contiguous(),
         k.contiguous(),
@@ -132,6 +172,11 @@ def gdn_prefill(
         cu_seqlens.contiguous(),
         out,
         final if output_final_state else out,
+        body.contiguous(),
+        pages.contiguous(),
+        pool,
+        pool.stride(0),
+        checkpoint is not None,
         heads,
         value_heads,
         key_dim,

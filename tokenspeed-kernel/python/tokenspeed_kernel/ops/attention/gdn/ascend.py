@@ -57,11 +57,13 @@ if current_platform().is_npu:
         qk_l2norm: bool,
         output_final_state: bool,
         output_h: bool,
+        checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> GdnChunkPrefillResult:
         """Apply packed GDN prefill with the shared K-last state contract.
 
         Arguments and return follow gdn_chunk_prefill; intermediate checkpoints
-        (output_h=True) are unsupported. The runtime owns checkpoint splitting.
+        (output_h=True) are unsupported. A single aligned checkpoint can be
+        written directly to the pool.
         """
         if output_h:
             raise NotImplementedError(
@@ -78,6 +80,7 @@ if current_platform().is_npu:
             cu_seqlens=cu_seqlens,
             qk_l2norm=qk_l2norm,
             output_final_state=output_final_state,
+            checkpoint=checkpoint,
         )
         return GdnChunkPrefillResult(out=out, final_state=final)
 

@@ -216,6 +216,43 @@ def _reject_skip_term(D: torch.Tensor | None) -> None:
         raise ValueError("the GDN/KDA recurrence has no D skip term")
 
 
+def _scan_gdn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scan in token order, optionally writing an aligned state before the tail."""
+    head_k_dim = query.shape[3]
+    beta = b.sigmoid()
+    g = fused_gdn_gating(A_log, a, dt_bias)
+    g = g.unsqueeze(0)
+    beta = beta.unsqueeze(0)
+
+    gdn_result = gdn_chunk_prefill(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale=head_k_dim**-0.5,
+        initial_state=recurrent_state,
+        cu_seqlens=query_start_loc,
+        qk_l2norm=True,
+        output_final_state=True,
+        output_h=False,
+        checkpoint=checkpoint,
+    )
+    return gdn_result.out, gdn_result.final_state
+
+
 def _prepare_gdn_decode_state_path(
     ssm_states: torch.Tensor,
     initial_state_indices: torch.Tensor,
@@ -447,6 +484,7 @@ class MambaAttnBackend(AttentionBackend):
     cache_consumer_families = frozenset({"state"})
     _verify_reads_committed_recurrent_state: bool = False
     _verify_packed_qkv_views: bool = False
+    _inline_gdn_checkpoint = False
     _decode_packed_qkv_views: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
@@ -1685,19 +1723,47 @@ class MambaAttnBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return prefill outputs and final states, saving internal checkpoints.
 
-        Without checkpoint execution metadata, scan the full batch once.
-        Otherwise every request enters the body: crossing rows stop at their
-        checkpoint and other rows finish there. Compact batches pack only real
-        tails, initialized from body final state. Capacity batches reserve a
-        tail slot per request, including zero-input dummy tokens. A dummy scan
-        is not an identity update: its output, checkpoint destination and final
-        state writeback must all be masked. Each valid input token is computed
-        once while aligned checkpoints and final continuation states are kept.
+        A scan can save its own checkpoint or run without one. When the
+        backend needs separate scans, every request enters the body. Crossing
+        rows stop at their checkpoint and other rows finish there. Compact
+        batches pack only real tails, initialized from body final state.
+        Capacity batches reserve a tail slot per request, including zero-input
+        dummy tokens. A dummy scan is not an identity update. Mask its output,
+        checkpoint destination and final state writeback. Each valid input token
+        is computed once while both states are kept.
 
         ``seq_len`` is the physical input extent. ``num_real_tokens`` excludes
         padding for ordinary metadata, but can be the packed storage extent for
         capacity metadata; live GPU boundaries still govern scan work.
         """
+        if (
+            self._inline_gdn_checkpoint
+            and query.device.type == "npu"
+            and type(checkpoint_batch) is _PrefillCheckpointBatch
+            and checkpoint_blocks is not None
+            and ssm_states.dtype == recurrent_state.dtype == torch.float32
+            and ssm_states[0].is_contiguous()
+        ):
+            # The scan keeps the aligned state live for its own tail. The
+            # scheduler still owns both checkpoint and continuation blocks.
+            _reject_skip_term(D)
+            return _scan_gdn(
+                query,
+                key,
+                value,
+                recurrent_state,
+                self.forward_metadata.scan_query_start_loc,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                a=a,
+                b=b,
+                checkpoint=(
+                    checkpoint_batch.body_query_start_loc,
+                    checkpoint_blocks,
+                    ssm_states,
+                ),
+            )
+
         if checkpoint_blocks is None or checkpoint_batch is None:
             metadata = self.forward_metadata
             scan_query_start_loc = metadata.scan_query_start_loc
@@ -2669,26 +2735,18 @@ class MambaAttnBackend(AttentionBackend):
             ``(core_attn_out, last_recurrent_state)``.
         """
         _reject_skip_term(D)
-        head_k_dim = query.shape[3]
-        beta = b.sigmoid()
-        g = fused_gdn_gating(A_log, a, dt_bias)
-        g = g.unsqueeze(0)
-        beta = beta.unsqueeze(0)
-
-        gdn_result = gdn_chunk_prefill(
+        return _scan_gdn(
             query,
             key,
             value,
-            g,
-            beta,
-            scale=head_k_dim**-0.5,
-            initial_state=recurrent_state,
-            cu_seqlens=query_start_loc,
-            qk_l2norm=True,
-            output_final_state=True,
-            output_h=False,
+            recurrent_state,
+            query_start_loc,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            a=a,
+            b=b,
+            checkpoint=None,
         )
-        return gdn_result.out, gdn_result.final_state
 
     def _prepare_prefill_scan_query_start_loc(
         self, query_start_loc: torch.Tensor

@@ -215,6 +215,50 @@ class HomeworkValidation(unittest.TestCase):
         torch.testing.assert_close(torch.cat(parts, 1), out, atol=0, rtol=0)
         torch.testing.assert_close(checkpoint, final, atol=0, rtol=0)
 
+    def test_gdn_prefill_checkpoint(self):
+        def indices(values):
+            return torch.tensor(values, device="npu", dtype=torch.int32)
+
+        pool = torch.full((5, 2, 16, 128, 128), -7.0, device="npu")
+        initial = torch.randn(3, 16, 128, 128, device="npu") * 0.01
+        q, k, v = (
+            torch.randn(1, 348, 32, 128, device="npu").bfloat16().split([8, 8, 16], 2)
+        )
+        g = -torch.rand(1, 348, 16, device="npu")
+        beta = torch.rand_like(g)
+
+        def scan(start, end, state, bounds, checkpoint):
+            return gdn_prefill(
+                q[:, start:end],
+                k[:, start:end],
+                v[:, start:end],
+                g[:, start:end],
+                beta[:, start:end],
+                initial_state=state,
+                cu_seqlens=indices(bounds),
+                scale=None,
+                qk_l2norm=True,
+                output_final_state=True,
+                checkpoint=checkpoint,
+            )
+
+        bounds = [0, 151, 191, 348]
+        expected = scan(0, 348, initial, bounds, None)
+        actual = scan(
+            0,
+            348,
+            initial,
+            bounds,
+            (indices([0, 128, 168, 296]), indices([4, -1, 2]), pool[:, 1]),
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        reference_pool = torch.full_like(pool, -7.0)
+        for row, page in [(0, 4), (2, 2)]:
+            start = bounds[row]
+            _, state = scan(start, start + 128, initial[row : row + 1], [0, 128], None)
+            reference_pool[page, 1] = state[0]
+        torch.testing.assert_close(pool, reference_pool, atol=0, rtol=0)
+
     def test_gdn_decode_multistep_and_slots(self):
         pool = (torch.randn(4, 16, 128, 128) * 0.01).npu()
         untouched = pool.cpu().clone()

@@ -195,6 +195,7 @@ def gdn_chunk_prefill(
     qk_l2norm: bool = False,
     output_final_state: bool = True,
     output_h: bool = False,
+    checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     override: str | None = None,
     solution: str | None = None,
 ) -> GdnChunkPrefillResult:
@@ -216,6 +217,8 @@ def gdn_chunk_prefill(
         output_final_state: Whether to return the final recurrent state.
         output_h: Whether to return intermediate recurrent checkpoints in the
             selected backend's native layout.
+        checkpoint: Optional Ascend checkpoint write. Supply cumulative body
+            lengths, destination block IDs and the K-last state pool.
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
 
@@ -240,6 +243,9 @@ def gdn_chunk_prefill(
         solution=solution,
         override=override,
     )
+
+    if checkpoint is not None and kernel.name != "ascend_gdn_chunk_prefill":
+        raise NotImplementedError(f"{kernel.name} cannot write inline GDN checkpoints")
 
     shape_params = {
         "batch_size": cu_seqlens.shape[0] - 1,
@@ -276,6 +282,7 @@ def gdn_chunk_prefill(
             qk_l2norm=qk_l2norm,
             output_final_state=output_final_state,
             output_h=output_h,
+            **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         )
 
 
