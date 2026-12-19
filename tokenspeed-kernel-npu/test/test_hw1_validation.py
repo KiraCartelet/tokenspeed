@@ -567,6 +567,28 @@ class HomeworkValidation(unittest.TestCase):
             torch.testing.assert_close(pool[[0, 3]], initial[[0, 3]], atol=0, rtol=0)
             self.assertEqual(actual[2].count_nonzero().item(), 0)
 
+    def test_strided_attention_gate(self):
+        from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+        # Use a packed Q/gate projection with padding between token rows.
+        x = torch.randn(17, 12 * 256, device="npu", dtype=torch.bfloat16)
+        packed = torch.randn(17, 13, 512, device="npu", dtype=x.dtype)
+        gate = packed[:, :12, 256:]
+        reference = sigmoid_mul(x.clone(), gate.reshape_as(x).contiguous())
+        sigmoid_mul(x, gate)
+        torch.testing.assert_close(x, reference, atol=0, rtol=0)
+
+    def test_gdn_local_head_gating(self):
+        from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
+
+        for heads in (16, 24):
+            a_log = torch.randn(heads)
+            bias = torch.randn(heads)
+            a = torch.randn(37, heads).bfloat16()
+            expected = -a_log.exp() * torch.nn.functional.softplus(a.float() + bias)
+            actual = fused_gdn_gating(a_log.npu(), a.npu(), bias.npu())
+            check(actual, expected, f"gdn_gate_{heads}", atol=3e-6, rtol=3e-6)
+
     def test_gdn_packed_continuation_scatter(self):
         rows = torch.tensor([3, -1, 1, 0, 2], device="npu", dtype=torch.int32)
         pages = torch.tensor([2, -1, 0, 4], device="npu", dtype=torch.int64)

@@ -70,7 +70,9 @@ def fused_gdn_gating(
     enable_pdl = pdl_enabled()
     batch, num_heads = a.shape
     seq_len = 1
-    grid = (batch, seq_len, triton.cdiv(num_heads, 8))
+    # One Ascend vector tile covers all 16 or 24 TP-local value heads.
+    block_h = 32 if a.device.type == "npu" else 8
+    grid = (batch, seq_len, triton.cdiv(num_heads, block_h))
     g = torch.empty_like(a, dtype=torch.float32)
     fused_gdn_gating_kernel[grid](
         g,
@@ -81,7 +83,7 @@ def fused_gdn_gating(
         num_heads,
         beta,
         threshold,
-        8,
+        block_h,
         num_warps=1,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),

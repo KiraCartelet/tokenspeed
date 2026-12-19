@@ -390,7 +390,13 @@ class ModelExecutorConfig:
             else 1
         )
         rope_parameters = get_rope_parameters(model_config.hf_text_config)
-        model_is_mrope = bool(rope_parameters and "mrope_section" in rope_parameters)
+        # Text-only mRoPE repeats the same position on all three axes.
+        # A single table lookup avoids per-layer AICPU indexing on Ascend.
+        model_is_mrope = bool(
+            rope_parameters
+            and "mrope_section" in rope_parameters
+            and not (server_args.device == "npu" and server_args.language_model_only)
+        )
 
         # Spec verify commits positions up to physical_context_len - 1 for a
         # finished request lingering one overlap step. Rope cos/sin tables are

@@ -97,3 +97,21 @@ def test_apply_rope(
     torch.testing.assert_close(
         k if k_out is None else k_out, expected_k, atol=2e-2, rtol=2e-2
     )
+
+
+def test_text_only_mrope_table() -> None:
+    from tokenspeed_kernel.ops.attention.prologue.composite import _rope_table
+    from tokenspeed_kernel.ops.attention.prologue.types import MRope, RopeStyle, Rotary
+
+    cache = torch.randn(8192, 64, device="npu")
+    positions = torch.tensor([0, 4000, 4095, 4096, 7561, 8191], device="npu")
+    plain = Rotary(cache, positions, RopeStyle.NEOX, None)
+    text = Rotary(
+        cache,
+        positions.repeat(3, 1),
+        RopeStyle.NEOX,
+        MRope(section=(11, 11, 10), interleaved=True),
+    )
+    pos, table = _rope_table(plain)
+    axes, gathered = _rope_table(text)
+    torch.testing.assert_close(table[pos], gathered[axes], atol=0, rtol=0)
