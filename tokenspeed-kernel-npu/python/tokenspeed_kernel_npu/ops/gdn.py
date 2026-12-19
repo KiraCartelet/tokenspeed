@@ -280,7 +280,7 @@ def _decode_step(
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3"])
-def _scatter_decode_state(
+def _scatter_recurrent_state(
     Pool,
     Scratch,
     Reads,
@@ -293,12 +293,19 @@ def _scatter_decode_state(
     V: tl.constexpr,
     K: tl.constexpr,
     DENSE_ROWS: tl.constexpr,
+    REMAP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     read = tl.load(Reads + row).to(tl.int64)
-    page = tl.load(Writes + row).to(tl.int64)
+    if read < 0:
+        return
+    # Prefill packs selected rows. Decode already has one destination per row.
+    dest = read if REMAP else row
+    page = tl.load(Writes + dest).to(tl.int64)
+    if page < 0:
+        return
     if DENSE_ROWS:
         pool_offsets = page * s0 + offsets
     else:
@@ -309,9 +316,42 @@ def _scatter_decode_state(
             + offsets % K * s3
         )
     scratch_offsets = row * (H * V * K) + offsets
-    valid = (offsets < H * V * K) & (read >= 0) & (page >= 0)
-    values = tl.load(Scratch + scratch_offsets, offsets < H * V * K, other=0)
+    valid = offsets < H * V * K
+    values = tl.load(Scratch + scratch_offsets, valid, other=0)
     tl.store(Pool + pool_offsets, values, valid)
+
+
+def scatter_recurrent_state(
+    pool: torch.Tensor,
+    states: torch.Tensor,
+    indices: torch.Tensor,
+    writes: torch.Tensor,
+    *,
+    remap: bool,
+) -> None:
+    """Write contiguous [rows, heads, V, K] states to separate pool storage.
+
+    Each negative index or destination suppresses the write. With remap,
+    indices select requests in writes. Otherwise they are decode read pages
+    and writes already follows batch order. Updates pool in place.
+    """
+    batch, heads, v, k = states.shape
+    dense = pool.stride()[1:] == (v * k, k, 1)
+    # A dense 128x128 head fits in one tile, including FP32 prefill states.
+    block = 128 * 128 if dense else 1024
+    _scatter_recurrent_state[(batch, triton.cdiv(heads * v * k, block))](
+        pool,
+        states,
+        indices,
+        writes,
+        *pool.stride(),
+        heads,
+        v,
+        k,
+        dense,
+        remap,
+        block,
+    )
 
 
 def gdn_decode(
@@ -411,20 +451,5 @@ def gdn_decode(
         enable_fp_fusion=False,
     )
     if stage:
-        dense_rows = initial_state.stride()[1:] == (value_width * width, width, 1)
-        block = 4096 if dense_rows else 1024
-        _scatter_decode_state[
-            (batch, triton.cdiv(value_heads * value_width * width, block))
-        ](
-            initial_state,
-            scratch,
-            reads,
-            writes,
-            *initial_state.stride(),
-            value_heads,
-            value_width,
-            width,
-            dense_rows,
-            block,
-        )
+        scatter_recurrent_state(initial_state, scratch, reads, writes, remap=False)
     return out

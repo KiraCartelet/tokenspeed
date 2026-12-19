@@ -866,6 +866,34 @@ def write_prefill_recurrent_checkpoints(
         raise ValueError("recurrent checkpoint states must be four-dimensional")
     if checkpoint_state.shape[1:] != ssm_states.shape[1:]:
         raise ValueError("checkpoint and pool recurrent-state shapes must agree")
+    if (
+        checkpoint_state.device.type == "npu"
+        and checkpoint_state.is_contiguous()
+        and rows.ndim == checkpoint_blocks.ndim == 1
+        and rows.dtype in (torch.int32, torch.int64)
+        and checkpoint_blocks.dtype in (torch.int32, torch.int64)
+        and rows.device
+        == checkpoint_blocks.device
+        == ssm_states.device
+        == checkpoint_state.device
+        and checkpoint_state.shape[0] == rows.numel()
+        and checkpoint_state.dtype == ssm_states.dtype
+        and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
+        and checkpoint_state.untyped_storage().data_ptr()
+        != ssm_states.untyped_storage().data_ptr()
+    ):
+        # Boolean indexing would synchronize four times per layer to size
+        # the compacted tensors. Keep the packed extent and skip padding on device.
+        from tokenspeed_kernel_npu.ops.gdn import scatter_recurrent_state
+
+        scatter_recurrent_state(
+            ssm_states,
+            checkpoint_state,
+            rows.contiguous(),
+            checkpoint_blocks.contiguous(),
+            remap=True,
+        )
+        return
     if not checkpoint_state.is_cuda:
         active = rows >= 0
         destinations = checkpoint_blocks.index_select(0, rows[active]).to(torch.int64)

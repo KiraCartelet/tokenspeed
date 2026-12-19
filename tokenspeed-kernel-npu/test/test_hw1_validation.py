@@ -28,6 +28,7 @@ import torch
 import torch_npu
 from tokenspeed_kernel.ops.attention._triton.prefill_state_checkpoints import (
     write_prefill_conv_checkpoints,
+    write_prefill_recurrent_checkpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.prefill_state_inputs import (
     prepare_prefill_state_inputs,
@@ -565,6 +566,35 @@ class HomeworkValidation(unittest.TestCase):
             )
             torch.testing.assert_close(pool[[0, 3]], initial[[0, 3]], atol=0, rtol=0)
             self.assertEqual(actual[2].count_nonzero().item(), 0)
+
+    def test_gdn_packed_continuation_scatter(self):
+        rows = torch.tensor([3, -1, 1, 0, 2], device="npu", dtype=torch.int32)
+        pages = torch.tensor([2, -1, 0, 4], device="npu", dtype=torch.int64)
+        # Mix live and padded rows, retain the adjacent layer, and write page 0.
+        for width, dtype, transpose in (
+            (128, torch.float32, False),
+            (64, torch.bfloat16, False),
+            (64, torch.float32, True),
+        ):
+            arena = torch.randn(6, 2, 3, 128, width, dtype=dtype, device="npu")
+            if transpose:
+                arena = arena.transpose(-1, -2)
+            states = torch.randn(5, *arena.shape[2:], dtype=dtype, device="npu")
+            expected = arena.clone()
+            for slot, page in ((0, 4), (3, 2), (4, 0)):
+                expected[page, 1].copy_(states[slot])
+            write_prefill_recurrent_checkpoints(states, arena[:, 1], pages, rows)
+            torch.testing.assert_close(arena, expected, atol=0, rtol=0)
+
+    def test_gdn_aliased_continuation_swap(self):
+        # When a temporary body tensor is also the source, take a snapshot
+        # before the first write can clobber a later read.
+        states = torch.randn(2, 3, 128, 128, device="npu")
+        expected = states.flip(0)
+        rows = torch.tensor([0, 1], device="npu")
+        pages = torch.tensor([1, 0], device="npu")
+        write_prefill_recurrent_checkpoints(states, states, pages, rows)
+        torch.testing.assert_close(states, expected, atol=0, rtol=0)
 
     def test_gated_rmsnorm_runtime(self):
         from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (

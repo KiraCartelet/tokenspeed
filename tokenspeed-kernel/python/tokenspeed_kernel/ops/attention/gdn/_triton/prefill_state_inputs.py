@@ -59,31 +59,41 @@ def _prepare_prefill_state_inputs_kernel(
 
     # Fresh conv windows stay on the allocator-zeroed working block; in-place
     # evolution needs no copy. Shared input snapshots are never written.
-    if conv_channel_stride == 1 and conv_position_stride * conv_state_len == conv_width:
-        # Both pages have the same dense, channel-contiguous layout.
-        conv_offset = offsets
-    else:
-        conv_offset = (
-            offsets // conv_state_len * conv_channel_stride
-            + offsets % conv_state_len * conv_position_stride
+    # Only a few tiles of a large recurrent page overlap the conv window.
+    # Skip the other masked transfers before constructing their addresses.
+    if tile * BLOCK < conv_width:
+        if (
+            conv_channel_stride == 1
+            and conv_position_stride * conv_state_len == conv_width
+        ):
+            # Both pages have the same dense, channel-contiguous layout.
+            conv_offset = offsets
+        else:
+            conv_offset = (
+                offsets // conv_state_len * conv_channel_stride
+                + offsets % conv_state_len * conv_position_stride
+            )
+        copy_conv = has_history & (source != destination) & (offsets < conv_width)
+        window = tl.load(
+            conv_states + source * conv_block_stride + conv_offset,
+            mask=copy_conv,
+            other=0,
         )
-    copy_conv = has_history & (source != destination) & (offsets < conv_width)
-    window = tl.load(
-        conv_states + source * conv_block_stride + conv_offset,
-        mask=copy_conv,
-        other=0,
-    )
-    tl.store(
-        conv_states + destination * conv_block_stride + conv_offset,
-        window,
-        mask=copy_conv,
-    )
+        tl.store(
+            conv_states + destination * conv_block_stride + conv_offset,
+            window,
+            mask=copy_conv,
+        )
 
-    state_offset = (
-        offsets // (key_dim * value_dim) * ssm_head_stride
-        + offsets // value_dim % key_dim * ssm_key_stride
-        + offsets % value_dim * ssm_value_stride
-    )
+    dense_head = ssm_value_stride == 1 and ssm_key_stride == value_dim
+    if dense_head and ssm_head_stride == key_dim * value_dim:
+        state_offset = offsets
+    else:
+        state_offset = (
+            offsets // (key_dim * value_dim) * ssm_head_stride
+            + offsets // value_dim % key_dim * ssm_key_stride
+            + offsets % value_dim * ssm_value_stride
+        )
     # Never read the null block or stale working-block bytes for a fresh row,
     # even if they contain NaNs. Materialize its logical zero directly.
     state = tl.load(
