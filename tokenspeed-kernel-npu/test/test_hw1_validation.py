@@ -26,12 +26,21 @@ import unittest
 
 import torch
 import torch_npu
+from tokenspeed_kernel.ops.attention._triton.prefill_state_checkpoints import (
+    write_prefill_conv_checkpoints,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.prefill_state_inputs import (
+    prepare_prefill_state_inputs,
+)
 from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
 from tokenspeed_kernel.ops.sampling import argmax
 from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
 from tokenspeed_kernel_npu.ops.mha import mha_decode_with_kvcache, mha_prefill
 
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.attention.linear.causal_conv1d import (
+    causal_conv1d_update,
+)
 
 
 def check(actual, expected, label, *, atol, rtol):
@@ -578,11 +587,89 @@ class HomeworkValidation(unittest.TestCase):
             )
             check(out, expected, f"gated_norm_{rows}", atol=0.04, rtol=0.02)
 
-    def test_conv_decode_history(self):
-        from tokenspeed.runtime.layers.attention.linear.causal_conv1d import (
-            causal_conv1d_update,
-        )
+    def test_gdn_prepare_shared_and_fresh_windows(self):
+        # Source 2 is shared. Source 0 is fresh, and source 4 is in place.
+        pages = torch.randn(7, 2, 3, 5120, device="npu", dtype=torch.bfloat16)
+        pool = pages[:, 1].transpose(1, 2)
+        expected = pages.clone()
+        expected[3, 1] = pages[2, 1]
+        expected[6, 1] = pages[2, 1]
+        states = torch.randn(7, 2, 24, 128, 128, device="npu")[:, 1]
+        states[0].fill_(float("nan"))
+        src = torch.tensor([2, 0, 2, 4], device="npu", dtype=torch.int32)
+        dst = torch.tensor([3, 5, 6, 4], device="npu", dtype=torch.int32)
+        recurrent, has_state = prepare_prefill_state_inputs(pool, states, src, dst)
+        reference = states.index_select(0, src.long())
+        reference[1].zero_()
+        torch.testing.assert_close(has_state, src > 0)
+        torch.testing.assert_close(recurrent, reference, atol=0, rtol=0)
+        torch.testing.assert_close(pages, expected, atol=0, rtol=0)
 
+    def test_conv_checkpoint_long_append_last_page(self):
+        channels = 5120
+        pages = torch.randn(4, 3, channels, device="npu", dtype=torch.bfloat16)
+        expected = pages.clone()
+        raw = torch.randn(1793, channels, device="npu", dtype=torch.bfloat16)
+        expected[1] = raw[1789:1792]
+        args = [
+            torch.tensor(values, device="npu", dtype=torch.int32)
+            for values in ([0], [3], [1], [0], [0], [1792])
+        ]
+        write_prefill_conv_checkpoints(raw, pages.transpose(1, 2), *args)
+        torch.testing.assert_close(pages, expected, atol=0, rtol=0)
+
+    def test_conv_checkpoint_resume_channels_last(self):
+        def indices(values):
+            return torch.tensor(values, device="npu", dtype=torch.int32)
+
+        # Two neighbouring windows share each physical page. The first
+        # checkpoint needs two tokens of history from the preceding turn.
+        channels = 5120
+        pages = torch.randn(7, 2, 3, channels, device="npu", dtype=torch.bfloat16)
+        before = pages.clone()
+        pool = pages[:, 1].transpose(1, 2)
+        raw = torch.randn(130, channels, device="npu", dtype=torch.bfloat16)
+        write_prefill_conv_checkpoints(
+            raw,
+            pool,
+            indices([1, 2]),
+            indices([4, 5]),
+            indices([3, 6]),
+            indices([0, 1]),
+            indices([0, 2]),
+            indices([1, 128]),
+        )
+        expected = before.clone()
+        expected[3, 1, :2] = before[1, 1, 1:]
+        expected[3, 1, 2] = raw[0]
+        expected[6, 1] = raw[-3:]
+        torch.testing.assert_close(pages, expected, atol=0, rtol=0)
+
+        weight = torch.randn(4, channels, device="npu", dtype=torch.bfloat16).t()
+        dense = pool.contiguous()
+        reads, writes = indices([3, 6, -1]), indices([[4], [5], [-1]])
+        for _ in range(2):
+            x = torch.randn(3, channels, device="npu", dtype=torch.bfloat16)
+
+            def update(state, w):
+                return causal_conv1d_update(
+                    x.clone(),
+                    state,
+                    w,
+                    activation="silu",
+                    conv_state_indices=reads,
+                    output_state_indices=writes,
+                    parent_indices=None,
+                )
+
+            actual = update(pool, weight)
+            reference = update(dense, weight.contiguous())
+            torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+            torch.testing.assert_close(pool, dense, atol=0, rtol=0)
+            torch.testing.assert_close(pages[:, 0], before[:, 0], atol=0, rtol=0)
+            reads = writes[:, 0]
+
+    def test_conv_decode_history(self):
         channels = 128
         weight = torch.randn(channels, 4).bfloat16()
         history = torch.randn(3, channels, 3).bfloat16()

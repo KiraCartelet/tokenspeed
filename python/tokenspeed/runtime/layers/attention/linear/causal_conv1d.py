@@ -532,7 +532,7 @@ def causal_conv1d_fn(
             assert (
                 conv_states is not None
             ), "ERROR: `has_initial_state` is used, which needs also `conv_states`"
-        assert weight.stride(1) == 1
+        assert 1 in weight.stride()
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
 
@@ -1162,7 +1162,7 @@ def causal_conv1d_update(
             assert (batch,) == conv_state_indices.shape
 
         assert num_cache_lines >= batch
-        assert weight.stride(1) == 1  # Need this
+        assert 1 in weight.stride()
         assert cache_seqlens is None
 
     out = x
@@ -1205,6 +1205,16 @@ def causal_conv1d_update(
     else:
         stride_output_state_indices_seq = stride_output_state_indices_step = 0
 
+    # A wide channel tile is efficient on Ascend only for unit-stride
+    # loads and stores. Gather/scatter variants need more local memory.
+    wide_tile = (
+        x.device.type == "npu"
+        and width == 4
+        and seqlen == 1
+        and stride_x_dim == stride_w_dim == stride_istate_dim == stride_o_dim == 1
+        and output_state_indices is not None
+        and intermediate_conv_window is None
+    )
     _causal_conv1d_update_kernel[grid](
         # Pointers to matrices
         x,
@@ -1252,7 +1262,7 @@ def causal_conv1d_update(
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        BLOCK_N=1024 if wide_tile else 256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_OUTPUT_STATE_INDICES=output_state_indices is not None,
         ENABLE_PDL=enable_pdl,

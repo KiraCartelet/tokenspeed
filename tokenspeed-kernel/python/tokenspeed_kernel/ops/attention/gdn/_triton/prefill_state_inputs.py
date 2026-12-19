@@ -59,10 +59,14 @@ def _prepare_prefill_state_inputs_kernel(
 
     # Fresh conv windows stay on the allocator-zeroed working block; in-place
     # evolution needs no copy. Shared input snapshots are never written.
-    conv_offset = (
-        offsets // conv_state_len * conv_channel_stride
-        + offsets % conv_state_len * conv_position_stride
-    )
+    if conv_channel_stride == 1 and conv_position_stride * conv_state_len == conv_width:
+        # Both pages have the same dense, channel-contiguous layout.
+        conv_offset = offsets
+    else:
+        conv_offset = (
+            offsets // conv_state_len * conv_channel_stride
+            + offsets % conv_state_len * conv_position_stride
+        )
     copy_conv = has_history & (source != destination) & (offsets < conv_width)
     window = tl.load(
         conv_states + source * conv_block_stride + conv_offset,
@@ -132,7 +136,14 @@ def prepare_prefill_state_inputs(
         for tensor in (ssm_states, state_in_blocks, state_out_blocks)
     ):
         raise ValueError("prefill caches and indices must be on the same device")
-    if not conv_states.is_cuda:
+    channels_last = (
+        conv_states.device.type == "npu"
+        and conv_states.stride()[1:] == (1, conv_states.shape[1])
+        and conv_states.shape[2] == 3
+        and ssm_states.stride()[1:]
+        == (ssm_states.shape[2] * ssm_states.shape[3], ssm_states.shape[3], 1)
+    )
+    if not conv_states.is_cuda and not channels_last:
         has_initial_state = state_in_blocks > 0
         safe_inputs = torch.where(
             has_initial_state, state_in_blocks, state_out_blocks
@@ -156,8 +167,9 @@ def prepare_prefill_state_inputs(
         recurrent_width = (
             ssm_states.shape[1] * ssm_states.shape[2] * ssm_states.shape[3]
         )
+        block = 2048 if channels_last else 512
         _prepare_prefill_state_inputs_kernel[
-            (rows, triton.cdiv(max(conv_width, recurrent_width), 512))
+            (rows, triton.cdiv(max(conv_width, recurrent_width), block))
         ](
             conv_states,
             ssm_states,
@@ -174,6 +186,6 @@ def prepare_prefill_state_inputs(
             *ssm_states.stride(),
             state_in_blocks.stride(0),
             state_out_blocks.stride(0),
-            BLOCK=512,
+            BLOCK=block,
         )
     return recurrent, has_initial_state

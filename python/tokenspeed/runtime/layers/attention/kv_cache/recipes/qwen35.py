@@ -177,6 +177,14 @@ class QwenGDNRecipe(CacheRecipe):
             return self._draft_fields(layer_id, occurrence)
         if self.layer_types[layer_id] == LINEAR_ATTENTION:
             conv_shape, conv_dtype, ssm_shape, ssm_dtype = self._state_shapes
+            # Ascend reads a vector of channels at a time. Speculative verify
+            # copies whole rows to a scratch buffer with the original strides.
+            channels_last = (
+                self.family == "qwen_gdn"
+                and str(self.attn_config.device).partition(":")[0] == "npu"
+                and not self.num_draft_layers
+                and self.attn_config.speculative_num_draft_tokens <= 1
+            )
             if self._pair_state_runs:
                 pair, position = divmod(occurrence, 3)
                 ssm_plane = f"unit.{2 * pair + position // 2}.{'ab'[position % 2]}"
@@ -197,6 +205,7 @@ class QwenGDNRecipe(CacheRecipe):
                     conv_shape,
                     conv_dtype,
                     exact_page_stride=False,
+                    storage_order=(1, 0) if channels_last else None,
                 ),
             )
         kv_dtype = scatter_stored_dtype_name(self.attn_config.kv_cache_dtype)

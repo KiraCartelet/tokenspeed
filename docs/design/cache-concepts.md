@@ -1142,7 +1142,18 @@ row, alternate periods belong to two state groups. Within each group the
 three SSM rows occupy the first three planes and the strided conv windows
 share the last plane at disjoint offsets. The KV group and its page stride
 stay unchanged. Incomplete pairs and incompatible shapes retain grouping
-by position within each period. Nemotron-H's Mamba2 runs are four or five layers
+by position within each period.
+
+On Ascend, Qwen3.5 GDN stores convolution windows with adjacent channels
+contiguous. A state field's optional `storage_order` lists its payload axes
+from slowest to fastest. For logical `[channels, history]`, order `(1, 0)`
+puts each time step in one contiguous vector. The page stride, offsets,
+transfer sizes and logical shape stay fixed. Host L2 copies these bytes
+unchanged. The prefill kernels restore the requested windows and write
+aligned checkpoints directly into their pages. Speculative verification
+keeps row-major storage for its raw copies to row-major scratch.
+
+Nemotron-H's Mamba2 runs are four or five layers
 long, so its recipe deals state layers round-robin instead and splits the
 attention layers into two KV groups whose K and V pages pack to the size of
 one SSM state; `recipes/mamba2.py` documents the layout. State pages carry no
