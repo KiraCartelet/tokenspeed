@@ -216,15 +216,22 @@ class HomeworkValidation(unittest.TestCase):
         torch.testing.assert_close(checkpoint, final, atol=0, rtol=0)
 
     def test_gdn_prefill_checkpoint(self):
+        for value_heads in (16, 24):
+            with self.subTest(value_heads=value_heads):
+                self._check_gdn_checkpoint(value_heads)
+
+    def _check_gdn_checkpoint(self, value_heads):
         def indices(values):
             return torch.tensor(values, device="npu", dtype=torch.int32)
 
-        pool = torch.full((5, 2, 16, 128, 128), -7.0, device="npu")
-        initial = torch.randn(3, 16, 128, 128, device="npu") * 0.01
+        pool = torch.full((5, 2, value_heads, 128, 128), -7.0, device="npu")
+        initial = torch.randn(3, value_heads, 128, 128, device="npu") * 0.01
         q, k, v = (
-            torch.randn(1, 348, 32, 128, device="npu").bfloat16().split([8, 8, 16], 2)
+            torch.randn(1, 348, 16 + value_heads, 128, device="npu")
+            .bfloat16()
+            .split([8, 8, value_heads], 2)
         )
-        g = -torch.rand(1, 348, 16, device="npu")
+        g = -torch.rand(1, 348, value_heads, device="npu")
         beta = torch.rand_like(g)
 
         def scan(start, end, state, bounds, checkpoint):
@@ -484,8 +491,12 @@ class HomeworkValidation(unittest.TestCase):
         )
 
     def test_gdn_decode_tp2_page_swap_and_padding(self):
-        # Exercise TP2's 8:16 Q:V head ratio with packed projection views.
-        batch, h, hv, d = 4, 8, 16, 128
+        for value_heads in (16, 24):
+            with self.subTest(value_heads=value_heads):
+                self._check_gdn_page_swap(value_heads)
+
+    def _check_gdn_page_swap(self, hv):
+        batch, h, d = 4, 8, 128
         packed = torch.randn(batch, 1, 2 * h + hv, d).bfloat16().npu()
         q, k, v = packed.split([h, h, hv], dim=2)
         a, b = torch.randn(batch, 1, 2 * hv).bfloat16().npu().chunk(2, dim=-1)

@@ -144,9 +144,10 @@ def gdn_prefill(
         if output_final_state
         else None
     )
-    # For the 4B TP2 geometry, reuse each Q/K and gate load across 64
-    # value rows. Keep the smaller working set for other head geometries.
-    bv = 64 if (heads, value_heads, key_dim, value_dim) == (8, 16, 128, 128) else 16
+    # Reuse Q/K and gates across 64 independent value rows for the
+    # Qwen3.5 4B and 27B TP2 geometries. The key reduction is unchanged.
+    wide_tile = heads == 8 and value_heads in (16, 24) and key_dim == value_dim == 128
+    bv = 64 if wide_tile else 16
     body, pages, pool = (cu_seqlens, cu_seqlens, initial_state)
     if checkpoint is not None:
         body, pages, pool = checkpoint
@@ -370,7 +371,7 @@ def gdn_decode(
         if stage
         else out
     )
-    bv = 16
+    bv = 64 if (heads, value_heads, width, value_width) == (8, 24, 128, 128) else 16
     _decode_step[(triton.cdiv(value_width, bv), value_heads, batch)](
         q,
         k,
