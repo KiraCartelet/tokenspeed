@@ -755,6 +755,18 @@ Its responsibilities:
   model regenerates from re-fed tokens, not a function of the prefix alone.
   Retention (`ExpiredBlocksAt`/`ReclaimExpired`) still slides their
   request-private pages out.
+* **Host replacement with Mamba state groups.** A reusable boundary needs both
+  a checkpoint and the history leading up to it. Their relative space needs
+  change as conversations grow. After filling free slots, the coordinator
+  ranks unpinned Host parents across groups by the most recent access of
+  any child. A past hit refreshes that epoch without granting permanent
+  priority over new conversations. Rebinding the oldest parents lets KV
+  grow into space held by older checkpoints and vice versa.
+  If whole parents cannot cover the batch's per-bucket demand, reuse
+  evictable children in the requested buckets first. Recheck each parent
+  before reclaiming it, since a child may now be in use.
+  Pools without Mamba state groups keep the existing child-first policy
+  and prefer previously acquired blocks. Device eviction is unchanged.
 * **Two tiers (Device/Host).** Device prefix publication can optionally
   stream to the Host tier (`stream_device_cache_to_host_`); a
   `pending_stores_` queue drives D2H transfers, alongside Host-side

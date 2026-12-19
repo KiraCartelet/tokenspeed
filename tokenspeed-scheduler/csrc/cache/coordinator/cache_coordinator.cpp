@@ -785,12 +785,21 @@ CacheCoordinator::HostAllocationBatch CacheCoordinator::AcquireHostBlocks(std::s
         }
     }
 
-    // Retention value of one Host cache entry: keep what a request has already
-    // proven useful, then the most recently accessed, then a stable tie-break.
-    const auto value = [](std::uint32_t candidate_group, CacheBlockLocation location,
-                          const PrefixCacheIndex::CachedBlockMetadata& metadata) {
-        return std::tuple{metadata.was_acquired, metadata.last_access_epoch, candidate_group, location.lcm_block_id,
-                          location.slot_index};
+    const auto has_unresolved = [&] {
+        return std::ranges::any_of(unresolved_by_group, [](const auto& indices) { return !indices.empty(); });
+    };
+    if (!has_unresolved()) {
+        batch.stats.allocated = batch.stats.requested;
+        return batch;
+    }
+
+    // A hit on an older snapshot must not protect a finished conversation
+    // against every new one. Hybrid groups share a single recency order.
+    const bool hybrid = HasMambaStateGroup();
+    const auto value = [hybrid](std::uint32_t candidate_group, CacheBlockLocation location,
+                                const PrefixCacheIndex::CachedBlockMetadata& metadata) {
+        return std::tuple{!hybrid && metadata.was_acquired, metadata.last_access_epoch, candidate_group,
+                          location.lcm_block_id, location.slot_index};
     };
     const auto lookup_value = [&](std::uint32_t candidate_group, CacheBlockLocation location) {
         const auto metadata = groups_[candidate_group].Index().MetadataFor(*host_pool_, location);
@@ -799,42 +808,42 @@ CacheCoordinator::HostAllocationBatch CacheCoordinator::AcquireHostBlocks(std::s
     };
     using HostCacheValue = decltype(lookup_value(std::uint32_t{}, CacheBlockLocation{}));
 
-    for (std::uint32_t group_id : group_order) {
-        std::vector<std::size_t>& unresolved = unresolved_by_group[group_id];
-        if (unresolved.empty()) {
-            continue;
-        }
-        ++batch.stats.same_group_scans;
-        // Host retention ranks was_acquired before epoch, unlike the eviction
-        // index, so finding the best victims needs a full group scan; each
-        // unresolved block then evicts the least valuable entry in its own
-        // bucket, which is exactly the hole it needs.
-        std::vector<PrefixCacheIndex::EvictionCandidate> local_victims =
-            groups_[group_id].Index().EvictableCandidates(*host_pool_);
-        std::ranges::sort(local_victims, {}, [&](const PrefixCacheIndex::EvictionCandidate& candidate) {
-            return value(group_id, candidate.location, candidate.metadata);
-        });
-        const GroupAllocator& allocator = groups_[group_id].Allocator();
-        std::vector<bool> consumed(local_victims.size(), false);
-        std::erase_if(unresolved, [&](std::size_t index) {
-            const std::int32_t bucket = buckets[index];
-            for (std::size_t v = 0; v < local_victims.size(); ++v) {
-                if (consumed[v] || allocator.BucketOf(local_victims[v].location) != bucket) {
-                    continue;
-                }
-                consumed[v] = true;
-                _assert(groups_[group_id].Index().Evict(*host_pool_, local_victims[v].location).has_value(),
-                        "selected Host child is not evictable");
-                batch.blocks[index] = acquire_in_bucket(group_id, bucket);
-                _assert(static_cast<bool>(batch.blocks[index]), "evicting a Host child did not free its bucket");
-                return true;
+    const auto reuse_children = [&] {
+        for (std::uint32_t group_id : group_order) {
+            std::vector<std::size_t>& unresolved = unresolved_by_group[group_id];
+            if (unresolved.empty()) {
+                continue;
             }
-            return false;
-        });
+            ++batch.stats.same_group_scans;
+            // Reuse the least valuable unpinned child in the requested bucket.
+            std::vector<PrefixCacheIndex::EvictionCandidate> local_victims =
+                groups_[group_id].Index().EvictableCandidates(*host_pool_);
+            std::ranges::sort(local_victims, {}, [&](const PrefixCacheIndex::EvictionCandidate& candidate) {
+                return value(group_id, candidate.location, candidate.metadata);
+            });
+            const GroupAllocator& allocator = groups_[group_id].Allocator();
+            std::vector<bool> consumed(local_victims.size(), false);
+            std::erase_if(unresolved, [&](std::size_t index) {
+                const std::int32_t bucket = buckets[index];
+                for (std::size_t v = 0; v < local_victims.size(); ++v) {
+                    if (consumed[v] || allocator.BucketOf(local_victims[v].location) != bucket) {
+                        continue;
+                    }
+                    consumed[v] = true;
+                    _assert(groups_[group_id].Index().Evict(*host_pool_, local_victims[v].location).has_value(),
+                            "selected Host child is not evictable");
+                    batch.blocks[index] = acquire_in_bucket(group_id, bucket);
+                    _assert(static_cast<bool>(batch.blocks[index]), "evicting a Host child did not free its bucket");
+                    return true;
+                }
+                return false;
+            });
+        }
+    };
+    if (!hybrid) {
+        reuse_children();
     }
-    const bool has_unresolved = std::ranges::any_of(
-        unresolved_by_group, [](const std::vector<std::size_t>& unresolved) { return !unresolved.empty(); });
-    if (has_unresolved) {
+    if (has_unresolved()) {
         ++batch.stats.cross_group_scans;
         std::vector<std::pair<HostCacheValue, std::int32_t>> victim_parents;
         victim_parents.reserve(static_cast<std::size_t>(host_pool_->NumLcmBlocks()));
@@ -856,6 +865,25 @@ CacheCoordinator::HostAllocationBatch CacheCoordinator::AcquireHostBlocks(std::s
             }
             _assert(parent_value.has_value(), "evictable Host parent has no children");
             victim_parents.emplace_back(*parent_value, parent_id);
+        }
+        // Same-group replacement alone freezes the split between KV and
+        // state at first saturation. Let the oldest whole parents change
+        // groups as histories grow. If pins leave too few whole parents,
+        // first use evictable children (including siblings of pinned slots).
+        if (hybrid) {
+            std::int64_t needed = 0;
+            for (std::uint32_t group_id : group_order) {
+                const GroupAllocator& allocator = groups_[group_id].Allocator();
+                std::vector<std::int64_t> demand(allocator.ShardCount(), 0);
+                for (std::size_t index : unresolved_by_group[group_id]) {
+                    ++demand[buckets[index]];
+                }
+                needed += ParentsNeededForBuckets(demand, host_pool_->FreeSlotsByBucket(group_id), /*dense_need=*/0,
+                                                  allocator.CacheBlocksPerLcmBlock());
+            }
+            if (needed > static_cast<std::int64_t>(victim_parents.size())) {
+                reuse_children();
+            }
         }
         std::ranges::sort(victim_parents);
 

@@ -349,9 +349,10 @@ public:
     // One Host block per (group, bucket) entry, in the bucket of the Device
     // block it will mirror -- under page-cyclic sharding the owner of a Host
     // page must be the owner of its Device page, so a copy's two ends select
-    // the same rows on every rank. Free capacity first, then the group's own
-    // least valuable entries in the needed buckets, then whole parents of
-    // any group; a shortfall leaves an empty reference.
+    // the same rows on every rank. Use free slots first. With snapshot
+    // groups prefer whole parents across groups when they cover demand.
+    // Otherwise reuse same-bucket children before rebinding whole parents.
+    // A shortfall leaves an empty reference.
     HostAllocationBatch AcquireHostBlocks(std::span<const std::uint32_t> group_ids,
                                           std::span<const std::int32_t> buckets);
     CacheBlockRef AcquireHostBlock(std::uint32_t group_id, std::int32_t bucket);

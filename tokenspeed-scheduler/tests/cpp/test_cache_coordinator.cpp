@@ -3131,6 +3131,64 @@ TEST(CacheCoordinatorStoreCandidates, SlideCreditExcludesUncachedOnlyWhenCollect
     on.Free(tables2);
 }
 
+TEST(CacheCoordinatorHostReplacement, GrowingHistoryReusesColdSnapshotBeforeBreakingANewPrefix) {
+    BlockPool device_pool(4, {2, 1});
+    BlockPool host_pool(3, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coordinator = MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    const auto publish = [&](const std::string& hash, std::uint32_t group) {
+        auto block = coordinator.AcquireHostBlock(group, /*bucket=*/0);
+        ASSERT_TRUE(block);
+        coordinator.CacheHostBlock(block, Key(hash, group));
+    };
+    const std::vector<std::string> old{"old"};
+    const std::vector<std::string> fresh{"fresh"};
+    publish("old", 0);
+    publish("old", 1);
+    ASSERT_EQ(MatchPrefixForTest(coordinator, old).host.num_common_tokens, 2);
+    // The two histories share a parent. Its newer child protects it, even
+    // though only the older conversation has previously had a Host hit.
+    publish("fresh", 0);
+    publish("fresh", 1);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    publish("extension", 0);
+    EXPECT_FALSE(coordinator.ContainsHostCachedBlock(Key("old", 1)));
+    EXPECT_TRUE(coordinator.ContainsHostCachedBlock(Key("old", 0)));
+    EXPECT_EQ(coordinator.ProbePrefix(fresh).host.num_common_tokens, 2);
+    EXPECT_EQ(host_pool.NumFreeSlots(0), 1);
+}
+
+TEST(CacheCoordinatorHostReplacement, HybridUsesChildrenWhenPinsPreventWholeParentReuse) {
+    BlockPool device_pool(4, {2, 1});
+    BlockPool host_pool(2, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coordinator = MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    auto pinned = coordinator.AcquireHostBlock(0, /*bucket=*/0);
+    coordinator.CacheHostBlock(pinned, Key("pinned", 0));
+    auto sibling = coordinator.AcquireHostBlock(0, /*bucket=*/0);
+    coordinator.CacheHostBlock(sibling, Key("sibling", 0));
+    sibling.reset();
+    auto snapshot = coordinator.AcquireHostBlock(1, /*bucket=*/0);
+    coordinator.CacheHostBlock(snapshot, Key("snapshot", 1));
+    snapshot.reset();
+
+    // Spending the only whole parent on history would strand the state write.
+    const std::array<std::uint32_t, 2> groups{0, 1};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    auto batch = coordinator.AcquireHostBlocks(groups, buckets);
+    EXPECT_EQ(batch.stats.allocated, 2u);
+    EXPECT_TRUE(coordinator.ContainsHostCachedBlock(Key("pinned", 0)));
+    EXPECT_FALSE(coordinator.ContainsHostCachedBlock(Key("sibling", 0)));
+}
+
 TEST(CacheCoordinatorHostReplacement, ReusesOneColdChildBeforeRebindingAParent) {
     BlockPool device_pool(2, {2, 1});
     BlockPool host_pool(1, {2, 1});
