@@ -260,6 +260,8 @@ to see what a replica would cost per step without collectives.
 See the [checkpoint results](GDN_CHECKPOINT.md) for the three cache configurations.
 The [GDN convolution study](GDN_CONV.md) measures channel layout, recurrent
 tiling and checkpoint handling on Qwen3.5-27B and 4B.
+The [hybrid attention study](HYBRID_TURNS.md) breaks down state transfers,
+text positions and gating after a prefix hit.
 
 Use the same pair of chips and the same installed scheduler for each run.
 Compare the three-group recipe at `8e4e8761`, the two-group recipe at
