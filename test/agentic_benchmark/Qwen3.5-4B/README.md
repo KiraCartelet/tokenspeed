@@ -257,7 +257,9 @@ to see what a replica would cost per step without collectives.
 
 ## GDN checkpoint experiment on Ascend
 
-See the [layer and workload results](GDN_CHECKPOINT.md) for the three configurations.
+See the [checkpoint results](GDN_CHECKPOINT.md) for the three cache configurations.
+The [GDN convolution study](GDN_CONV.md) measures channel layout, recurrent
+tiling and checkpoint handling on Qwen3.5-27B and 4B.
 
 Use the same pair of chips and the same installed scheduler for each run.
 Compare the three-group recipe at `8e4e8761`, the two-group recipe at
