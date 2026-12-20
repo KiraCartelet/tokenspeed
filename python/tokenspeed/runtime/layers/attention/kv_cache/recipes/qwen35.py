@@ -177,13 +177,12 @@ class QwenGDNRecipe(CacheRecipe):
             return self._draft_fields(layer_id, occurrence)
         if self.layer_types[layer_id] == LINEAR_ATTENTION:
             conv_shape, conv_dtype, ssm_shape, ssm_dtype = self._state_shapes
-            # Ascend reads a vector of channels at a time. Speculative verify
-            # copies whole rows to a scratch buffer with the original strides.
+            # Ascend reads a vector of channels at a time. Verify scratch
+            # preserves this within-row layout for every candidate.
             channels_last = (
                 self.family == "qwen_gdn"
                 and str(self.attn_config.device).partition(":")[0] == "npu"
                 and not self.num_draft_layers
-                and self.attn_config.speculative_num_draft_tokens <= 1
             )
             if self._pair_state_runs:
                 pair, position = divmod(occurrence, 3)
@@ -287,7 +286,11 @@ class QwenGDNRecipe(CacheRecipe):
     @override
     def workspace_bytes(self) -> int:
         """Return bytes needed to stage the GDN verify window."""
-        if not self.num_draft_layers:
+        # A model-free drafter still needs target state for every prefix.
+        if (
+            not self.num_draft_layers
+            and self.attn_config.speculative_num_draft_tokens <= 1
+        ):
             return 0
         verify_rows = self.attn_config.max_bs * (
             int(self.server_args.speculative_num_draft_tokens) + 1

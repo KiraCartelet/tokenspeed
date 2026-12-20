@@ -1210,7 +1210,6 @@ def causal_conv1d_update(
     wide_tile = (
         x.device.type == "npu"
         and width == 4
-        and seqlen == 1
         and stride_x_dim == stride_w_dim == stride_istate_dim == stride_o_dim == 1
         and output_state_indices is not None
         and intermediate_conv_window is None

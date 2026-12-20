@@ -276,6 +276,162 @@ class HomeworkValidation(unittest.TestCase):
             reference_pool[page, 1] = state[0]
         torch.testing.assert_close(pool, reference_pool, atol=0, rtol=0)
 
+    def test_gdn_verify_every_prefix_matches_single_steps(self):
+        from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
+
+        for heads in (16, 24):
+            # A padded sequence and a different read page per live sequence.
+            batch, steps = 3, 4
+
+            def rand(*shape):
+                return torch.randn(*shape, dtype=torch.bfloat16, device="npu")
+
+            packed = rand(batch, steps, 16 + heads, 128)
+            q, k, v = packed.split([8, 8, heads], dim=2)
+            a, b = rand(batch, steps, 2 * heads).chunk(2, dim=-1)
+            pool = rand(16, heads, 128, 128).float()
+            reference = pool.clone()
+            reads = torch.tensor([2, 0, -1], dtype=torch.int32, device="npu")
+            writes = torch.arange(4, 16, dtype=torch.int32, device="npu").view(
+                batch, steps
+            )
+            config = dict(
+                A_log=rand(heads).float(),
+                dt_bias=rand(heads),
+                scale=None,
+                use_qk_l2norm=True,
+            )
+            actual = gdn_decode_mtp(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                initial_state=pool,
+                initial_state_indices=reads,
+                output_state_indices=writes,
+                disable_state_update=False,
+                tree_ancestors=None,
+                **config,
+            )
+            expected = []
+            for i in range(steps):
+                at = slice(i, i + 1)
+                expected.append(
+                    gdn_decode(
+                        q[:, at],
+                        k[:, at],
+                        v[:, at],
+                        a=a[:, at],
+                        b=b[:, at],
+                        initial_state=reference,
+                        initial_state_indices=reads,
+                        output_state_indices=writes[:, i],
+                        **config,
+                    )
+                )
+                reads = writes[:, i].clone()
+                reads[-1] = -1
+            torch.testing.assert_close(
+                actual, torch.cat(expected, dim=1), atol=0, rtol=0
+            )
+            torch.testing.assert_close(pool, reference, atol=0, rtol=0)
+
+    def test_paged_verify_is_causal_across_page_boundary(self):
+        q = torch.randn(2, 4, 8, 256).bfloat16().npu()
+        k, v = [torch.randn(4, 128, 2, 256).bfloat16().npu() for _ in range(2)]
+        table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32, device="npu")
+        lengths = torch.tensor([4, 130], dtype=torch.int32, device="npu")
+        out = mha_decode_with_kvcache(
+            q.flatten(0, 1), k, v, table, lengths, max_seqlen_k=256, max_seqlen_q=4
+        )
+        expected = torch.stack(
+            [
+                mha_decode_with_kvcache(
+                    q[:, i], k, v, table, lengths - (3 - i), max_seqlen_k=256
+                )
+                for i in range(4)
+            ],
+            dim=1,
+        )
+        check(out.view_as(q), expected.cpu(), "mha_causal_verify", atol=0.02, rtol=0.02)
+
+    def test_verified_state_copy_splits_large_ascend_grid(self):
+        from tokenspeed_kernel.ops.kvcache.triton import copy_state_rows
+
+        # Eight chunks per row and 8194 rows cross the Ascend launch limit
+        # in the middle of layer two. Only two rows need real destination pages.
+        width = 65536
+        src = torch.arange(4 * width, dtype=torch.int32, device="npu").view(2, 2, width)
+        dst = torch.zeros_like(src)
+
+        def addresses(tensor):
+            return torch.tensor(
+                [layer.data_ptr() for layer in tensor], dtype=torch.uint64, device="npu"
+            )
+
+        strides = torch.full((2,), width, dtype=torch.int64, device="npu")
+        reads = torch.full((8194,), -1, dtype=torch.int32, device="npu")
+        writes = torch.full_like(reads, -1)
+        reads[0], writes[0] = 1, 0
+        reads[-1], writes[-1] = 0, 1
+        copy_state_rows(
+            addresses(src),
+            addresses(dst),
+            reads,
+            writes,
+            row_bytes=width * 4,
+            src_row_strides=strides,
+            dst_row_strides=strides,
+        )
+        torch.testing.assert_close(dst[0, 0], src[0, 1], atol=0, rtol=0)
+        torch.testing.assert_close(dst[1, 1], src[1, 0], atol=0, rtol=0)
+
+    def test_prompt_lookup_accepted_prefix_and_padding(self):
+        from tokenspeed_kernel.ops.sampling.prompt_lookup import prompt_lookup
+
+        def ids(values):
+            return torch.tensor(values, dtype=torch.int32, device="npu")
+
+        history = torch.full((4, 2048), -1, dtype=torch.int32, device="npu")
+        # A restored prefix in slot 3. The longer match wins over the
+        # later two-token suffix and neither rejected token enters history.
+        history[3, :9] = ids([2, 3, 5, 6, 10, 24, 3, 5, 44])
+        actual = prompt_lookup(
+            history,
+            ids([0, 0, 0, 9]),
+            ids([1, 2, 3, 0]).long(),
+            ids([1, 1, 1, 0]).bool(),
+            ids([0, 3, 5, 9, 13]),
+            ids([2, 3, 2, 90, 91, 2, 3, 99, 100, 11, 12, 13, 14]),
+            ids([3, 3, 5, 6, 7, 9, 9, 9, 9]),
+            ids([1, 0, 2, 4]),
+            num_extends=2,
+            prefill_outputs=1,
+            width=4,
+        )
+        self.assertEqual(
+            actual.cpu().tolist(), [[3, 2, 3, 2], [0] * 4, [5, 6, 10, 24], [0] * 4]
+        )
+        self.assertEqual(history[2, :3].cpu().tolist(), [90, 91, -1])
+        self.assertEqual(history[3, 9:13].cpu().tolist(), [2, 3, -1, -1])
+        self.assertTrue((history[0] == -1).all().item())
+        # Reuse slot zero with a one-token prompt at the beginning of the slab.
+        actual = prompt_lookup(
+            history,
+            ids([0] * 4),
+            ids([0]).long(),
+            ids([1]).bool(),
+            ids([0, 1]),
+            ids([17]),
+            ids([9]),
+            ids([1]),
+            num_extends=1,
+            prefill_outputs=1,
+            width=3,
+        )
+        self.assertEqual(actual.cpu().tolist(), [[9, 9, 9]])
+
     def test_gdn_decode_multistep_and_slots(self):
         pool = (torch.randn(4, 16, 128, 128) * 0.01).npu()
         untouched = pool.cpu().clone()

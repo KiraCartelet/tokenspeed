@@ -230,53 +230,63 @@ def _decode_step(
     SCALE: tl.constexpr,
     NORMALIZE: tl.constexpr,
     STAGE: tl.constexpr,
+    STEPS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
 ):
     tile = tl.program_id(0)
     vh = tl.program_id(1)
-    row = tl.program_id(2)
+    seq = tl.program_id(2)
     kh = vh // (HV // H)
     cols = tl.arange(0, BK)
     rows = tile * BV + tl.arange(0, BV)
-    live = tl.load(Reads + row).to(tl.int64)
+    live = tl.load(Reads + seq).to(tl.int64)
     valid = (rows[:, None] < DV) & (cols[None, :] < DK)
     offsets = vh * ps1 + rows[:, None] * ps2 + cols[None, :] * ps3
     state = tl.load(Pool + live * ps0 + offsets, valid & (live >= 0), other=0)
     # Match the native operator's BF16 state and normalized-Q/K inputs.
     state = state.to(tl.bfloat16).to(tl.float32)
-    q = tl.load(Q + row * qr + kh * qh + cols * qd, cols < DK, 0).to(tl.float32)
-    k = tl.load(K + row * kr + kh * kh_stride + cols * kd, cols < DK, 0).to(tl.float32)
-    if NORMALIZE:
-        q = (q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
-        k = (k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
-    v = tl.load(V + row * vr + vh * vhs + rows * vd, rows < DV, 0).to(tl.float32)
-    x = tl.load(A + row * ar + vh * ah).to(tl.float32) + tl.load(Bias + vh).to(
-        tl.float32
-    )
-    # Stable softplus, including the negative tail where 1 + exp(x) rounds to 1.
-    e = tl.exp(-tl.abs(x))
-    correction = tl.where(e < 1e-3, e * (1.0 - 0.5 * e), tl.log(1.0 + e))
-    dt = tl.maximum(x, 0.0) + correction
-    state *= tl.exp(-tl.exp(tl.load(A_log + vh).to(tl.float32)) * dt)
-    beta = (
-        tl.sigmoid(tl.load(B + row * br + vh * bh).to(tl.float32))
-        .to(tl.bfloat16)
-        .to(tl.float32)
-    )
-    delta = (v - tl.sum(state * k[None, :], 1)) * beta
-    state += delta[:, None] * k[None, :]
-    y = tl.sum(state * q[None, :], 1) * SCALE
-    tl.store(Out + (row * HV + vh) * DV + rows, tl.where(live >= 0, y, 0.0), rows < DV)
-    rounded = state.to(tl.bfloat16)
-    if STAGE:
-        dense = ((row * HV + vh) * DV + rows[:, None]) * DK + cols[None, :]
-        tl.store(Next + dense, rounded, valid)
-    else:
-        dest = tl.load(Writes + row).to(tl.int64)
-        tl.store(
-            Pool + dest * ps0 + offsets, rounded, valid & (live >= 0) & (dest >= 0)
+    for step in range(STEPS):
+        row = seq * STEPS + step
+        q = tl.load(Q + row * qr + kh * qh + cols * qd, cols < DK, 0).to(tl.float32)
+        k = tl.load(K + row * kr + kh * kh_stride + cols * kd, cols < DK, 0).to(
+            tl.float32
         )
+        if NORMALIZE:
+            q = (q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
+            k = (k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)).to(tl.bfloat16).to(tl.float32)
+        v = tl.load(V + row * vr + vh * vhs + rows * vd, rows < DV, 0).to(tl.float32)
+        x = tl.load(A + row * ar + vh * ah).to(tl.float32) + tl.load(Bias + vh).to(
+            tl.float32
+        )
+        # Stable softplus, including the negative tail where 1 + exp(x) rounds to 1.
+        e = tl.exp(-tl.abs(x))
+        correction = tl.where(e < 1e-3, e * (1.0 - 0.5 * e), tl.log(1.0 + e))
+        dt = tl.maximum(x, 0.0) + correction
+        state *= tl.exp(-tl.exp(tl.load(A_log + vh).to(tl.float32)) * dt)
+        beta = (
+            tl.sigmoid(tl.load(B + row * br + vh * bh).to(tl.float32))
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        delta = (v - tl.sum(state * k[None, :], 1)) * beta
+        state += delta[:, None] * k[None, :]
+        y = tl.sum(state * q[None, :], 1) * SCALE
+        tl.store(
+            Out + (row * HV + vh) * DV + rows, tl.where(live >= 0, y, 0.0), rows < DV
+        )
+        rounded = state.to(tl.bfloat16)
+        if STAGE:
+            dense = ((row * HV + vh) * DV + rows[:, None]) * DK + cols[None, :]
+            tl.store(Next + dense, rounded, valid)
+        else:
+            dest = tl.load(Writes + row).to(tl.int64)
+            tl.store(
+                Pool + dest * ps0 + offsets, rounded, valid & (live >= 0) & (dest >= 0)
+            )
+        # A rejected branch can end at any step. Round as a separate
+        # decode would before advancing to the next candidate.
+        state = rounded.to(tl.float32)
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3"])
@@ -369,19 +379,21 @@ def gdn_decode(
     scale: float | None,
     use_qk_l2norm: bool,
 ) -> torch.Tensor:
-    """Run single-token decode and update the selected K-last pages.
+    """Run decode or chain verification and update selected K-last pages.
 
-    Q/K/V are BF16 [batch, 1, heads, width]; a/b are raw gate logits.
+    Q/K/V are BF16 [batch, steps, heads, width]. A and B are raw gate logits.
     State is [pages, value_heads, value_width, key_width]. Reads and writes
     round to BF16, with FP32 arithmetic inside each step.
     Negative read rows produce zero output and never write; negative write
-    rows suppress writeback. None writes to the read rows. Scale=None uses
-    key_width**-0.5. Returns [batch, 1, value_heads, value_width] BF16 output.
+    rows suppress writeback. Single steps may reuse read rows by passing
+    None. Chains require disjoint [batch, steps] scratch rows that cannot
+    overlap any read row. Scale=None uses
+    key_width**-0.5. Returns [batch, steps, value_heads, value_width] BF16 output.
     """
     batch, steps, heads, width = q.shape
     value_heads, value_width = v.shape[-2:]
-    if steps != 1 or k.shape != q.shape or v.shape[:2] != (batch, 1):
-        raise ValueError("Ascend GDN decode requires single-token Q/K/V")
+    if steps < 1 or k.shape != q.shape or v.shape[:2] != (batch, steps):
+        raise ValueError("Ascend GDN decode requires matching Q/K/V windows")
     if value_heads % heads or max(heads, value_heads, width, value_width) > 256:
         raise ValueError("Unsupported Ascend GDN head geometry")
     if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
@@ -393,17 +405,26 @@ def gdn_decode(
     writes = (
         initial_state_indices if output_state_indices is None else output_state_indices
     )
-    if a.shape != (batch, 1, value_heads) or b.shape != a.shape:
+    if a.shape != (batch, steps, value_heads) or b.shape != a.shape:
         raise ValueError("Invalid GDN decode gate shapes")
     if A_log.shape != (value_heads,) or dt_bias.shape != A_log.shape:
         raise ValueError("Invalid GDN decay parameter shapes")
-    if initial_state_indices.shape != (batch,) or writes.shape != (batch,):
-        raise ValueError("Expected one read and write index per decode row")
+    if steps > 1:
+        # Verify writes a disjoint scratch row for every prefix. The scheduler
+        # publishes only the accepted row after target sampling.
+        if writes.shape != (batch, steps):
+            raise ValueError("Verify requires a separate destination for each prefix")
+    if initial_state_indices.shape != (batch,) or (
+        steps == 1 and writes.shape != (batch,)
+    ):
+        raise ValueError(
+            "Expected one read index per request and one write index per token"
+        )
     reads, writes = initial_state_indices.contiguous(), writes.contiguous()
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     # A write page may be another row's source. Stage the new states for a
     # multi-row remap rather than synchronizing to inspect indices on the CPU.
-    stage = batch > 1
+    stage = batch > 1 and steps == 1
     scratch = (
         torch.empty(
             (batch, value_heads, value_width, width), dtype=q.dtype, device=q.device
@@ -411,7 +432,15 @@ def gdn_decode(
         if stage
         else out
     )
-    bv = 64 if (heads, value_heads, width, value_width) == (8, 24, 128, 128) else 16
+    bv = (
+        64
+        if (steps > 1 and width == 128)
+        or (heads, value_heads, width, value_width) == (8, 24, 128, 128)
+        else 16
+    )
+    # Flattening preserves packed projections and handles strided
+    # candidate slices whose batch and time axes cannot be merged as a view.
+    q, k, v, a, b = (x.flatten(0, 1) for x in (q, k, v, a, b))
     _decode_step[(triton.cdiv(value_width, bv), value_heads, batch)](
         q,
         k,
@@ -425,19 +454,11 @@ def gdn_decode(
         writes,
         scratch,
         out,
-        q.stride(0),
-        q.stride(2),
-        q.stride(3),
-        k.stride(0),
-        k.stride(2),
-        k.stride(3),
-        v.stride(0),
-        v.stride(2),
-        v.stride(3),
-        a.stride(0),
-        a.stride(2),
-        b.stride(0),
-        b.stride(2),
+        *q.stride(),
+        *k.stride(),
+        *v.stride(),
+        *a.stride(),
+        *b.stride(),
         *initial_state.stride(),
         heads,
         value_heads,
@@ -446,6 +467,7 @@ def gdn_decode(
         width**-0.5 if scale is None else scale,
         use_qk_l2norm,
         stage,
+        steps,
         triton.next_power_of_2(width),
         bv,
         enable_fp_fusion=False,

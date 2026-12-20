@@ -759,12 +759,17 @@ class MambaAttnBackend(AttentionBackend):
         layer_ids = tuple(self._state_layer_ids())
         for layer_id in layer_ids:
             conv, ssm = self._state_components(layer_id)
+            # Seed and commit copy physical rows verbatim. Preserve the
+            # channel order but drop the arena padding between rows.
+            conv_shape = conv.shape[1:]
+            channels_last = conv.stride(1) == 1
+            conv_buffer = torch.zeros(
+                (rows_needed, *(conv_shape[::-1] if channels_last else conv_shape)),
+                dtype=conv.dtype,
+                device=conv.device,
+            )
             scratch[layer_id] = (
-                torch.zeros(
-                    (rows_needed, *conv.shape[1:]),
-                    dtype=conv.dtype,
-                    device=conv.device,
-                ),
+                conv_buffer.transpose(1, 2) if channels_last else conv_buffer,
                 (
                     None
                     if self.replay_ssm
@@ -874,6 +879,9 @@ class MambaAttnBackend(AttentionBackend):
                 raise RuntimeError("verify state rows must be uniform per kind")
             conv_src.append(conv.data_ptr())
             conv_dst.append(conv_scratch.data_ptr())
+            if conv.stride(1) == 1:
+                conv = conv.transpose(1, 2)
+                conv_scratch = conv_scratch.transpose(1, 2)
             conv_src_st.append(row_stride_i32(conv))
             conv_dst_st.append(row_stride_i32(conv_scratch))
             ssm_src.append(ssm.data_ptr())

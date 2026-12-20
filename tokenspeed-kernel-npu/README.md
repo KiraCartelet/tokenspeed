@@ -63,6 +63,11 @@ reshape directly to BSH; ragged Q/K/V share the same device padding indices.
 Paged extend can also bypass packing for equal-length query chunks, regardless
 of the prefix lengths or physical KV page order.
 
+Paged target verification uses a fixed query width. The query window ends
+at the current KV length, so each row can see its prefix and only its own
+or earlier candidate positions. Graph replay supplies a full window length
+for padding rows and the live KV lengths for other rows.
+
 ## Qwen3.5 MLP
 
 The dense BF16 MLP uses the native `npu_swiglu` for unclamped activations;
@@ -84,7 +89,14 @@ equivalence. A batch of one writes directly to its destination page. Larger
 batches stage updated states before a scatter: even when two requests swap
 pages both must read the pre-step contents.
 
-On one visible chip run `python -m pytest -q -x tokenspeed-kernel-npu/test/test_hw1_validation.py -k gdn_decode`
+For a verification chain the scheduler gives every prefix a separate
+scratch row. A tile loads the initial recurrent state once and advances all
+steps locally, rounding to BF16 between steps. The accepted position selects
+both the recurrent state and the short convolution window to publish.
+Scratch and cache pages share channel order so the seed and commit copies
+can move complete rows. This path requires disjoint scratch destinations.
+
+On one visible chip run `python -m pytest -q -x tokenspeed-kernel-npu/test/test_hw1_validation.py -k 'gdn_decode or gdn_verify or paged_verify'`
 in the environment above. In addition to the multi-step CPU reference, this
 compares a packed TP2-shaped batch against CANN with shared reads, swapped
 pages, padding and suppressed writes. For serving A/B, keep the prefill kernel,

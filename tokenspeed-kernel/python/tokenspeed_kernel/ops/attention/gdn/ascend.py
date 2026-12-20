@@ -124,3 +124,56 @@ if current_platform().is_npu:
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
         )
+
+    @register_kernel(
+        "attention",
+        "gdn_decode_mtp",
+        name="ascend_gdn_decode_mtp",
+        solution="ascend",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.PERFORMANT,
+        traits={"head_dim": frozenset({128})},
+    )
+    def ascend_gdn_decode_mtp(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        b: torch.Tensor,
+        initial_state: torch.Tensor,
+        initial_state_indices: torch.Tensor,
+        output_state_indices: torch.Tensor | None,
+        scale: float | None,
+        use_qk_l2norm: bool,
+        disable_state_update: bool,
+        intermediate_states_buffer: torch.Tensor | None,
+        tree_ancestors: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run gdn_decode_mtp on a chain with disjoint scratch destinations."""
+        if (
+            tree_ancestors is not None
+            or disable_state_update
+            or intermediate_states_buffer is not None
+            or output_state_indices is None
+        ):
+            raise NotImplementedError(
+                "Ascend GDN verify requires disjoint chain output pages"
+            )
+        return gdn_decode(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            a=a,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            output_state_indices=output_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+        )

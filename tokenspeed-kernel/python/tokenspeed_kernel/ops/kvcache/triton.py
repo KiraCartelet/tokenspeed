@@ -546,7 +546,7 @@ def zero_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer"])
+@triton.jit(do_not_specialize=["rows_per_layer", "first_row"])
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -555,6 +555,7 @@ def _copy_state_rows_kernel(
     src_rows_ptr,
     dst_rows_ptr,
     rows_per_layer,
+    first_row,
     ROW_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -568,7 +569,7 @@ def _copy_state_rows_kernel(
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    work_index = tl.program_id(0)
+    work_index = first_row + tl.program_id(0)
     chunk_index = tl.program_id(1)
     layer_index = work_index // rows_per_layer
 
@@ -659,21 +660,28 @@ def copy_state_rows(
         raise ValueError("row_bytes must be positive and divisible by 4")
 
     row_i32 = row_bytes // 4
-    block_i32 = 1024
+    block_i32 = 8192 if src_rows.device.type == "npu" else 1024
     chunks = triton.cdiv(row_i32, block_i32)
-    _copy_state_rows_kernel[(total, chunks)](
-        src_addresses,
-        dst_addresses,
-        src_row_strides,
-        dst_row_strides,
-        src_rows,
-        dst_rows,
-        total // num_layers,
-        ROW_I32=row_i32,
-        BLOCK_I32=block_i32,
-        ENABLE_PDL=enable_pdl,
-        **({"launch_pdl": True} if enable_pdl else {}),
-    )
+    # Ascend limits the product of grid dimensions to 65535. Keep a
+    # layer-major row number across launches so an odd last slice can
+    # start partway through a layer without shifting its address table.
+    limit = 65535 // chunks if src_rows.device.type == "npu" else total
+    for first_row in range(0, total, limit):
+        rows = min(total - first_row, limit)
+        _copy_state_rows_kernel[(rows, chunks)](
+            src_addresses,
+            dst_addresses,
+            src_row_strides,
+            dst_row_strides,
+            src_rows,
+            dst_rows,
+            total // num_layers,
+            first_row,
+            ROW_I32=row_i32,
+            BLOCK_I32=block_i32,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
 
 
 @triton.jit(do_not_specialize=["batch_size"])

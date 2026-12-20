@@ -484,8 +484,10 @@ def _tiny_linear_attn():
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", "npu"])
-def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(device: str) -> None:
+@pytest.mark.parametrize("device,width", [("cpu", 1), ("npu", 1), ("npu", 4)])
+def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(
+    device: str, width: int
+) -> None:
     layers = (LINEAR_ATTENTION, LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION) * 8
     config = AttnConfig(
         components=(
@@ -509,14 +511,20 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(device: str) -> No
                 tp_size=2,
             ),
         ),
-        **_model_wide_kwargs(prefix_granularity=128, device=device),
+        **_model_wide_kwargs(
+            prefix_granularity=128, device=device, speculative_num_draft_tokens=width
+        ),
     )
+    # Lookup has no draft layers. Each target layer still needs an initial
+    # state and one row per possible accepted length.
+    row_bytes = 4096 * 3 * 2 + 16 * 128 * 128 * 4
+    workspace = 24 * config.max_bs * (width + 1) * row_bytes if width > 1 else 0
     setup = prepare_cache_setup(
         family="qwen_gdn",
         server_args=SimpleNamespace(
             prefix_granularity=128,
             max_total_tokens=None,
-            speculative_num_draft_tokens=0,
+            speculative_num_draft_tokens=width,
             speculative_eagle_topk=1,
         ),
         model_config=SimpleNamespace(
@@ -525,11 +533,12 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(device: str) -> No
         attn_config=config,
         draft_model_config=None,
         draft_attn_config=None,
-        cache_budget_bytes=4 * 16 * 1024**2,
+        cache_budget_bytes=4 * 16 * 1024**2 + workspace,
         probe_batch_rows=None,
-        decode_input_tokens=1,
+        decode_input_tokens=width,
         overlap_schedule_depth=0,
     )
+    assert setup.fixed_workspace_bytes == workspace
     plan = setup.spec.memory_plan
     assert plan.lcm_block_bytes == 16 * 1024**2
     assert {g.group_id: g.cache_blocks_per_lcm_block for g in plan.groups} == {

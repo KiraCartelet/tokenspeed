@@ -1145,11 +1145,12 @@ class ForwardStepRunner:
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
-                graph.update(
-                    cpu_update_input=[
-                        {"actual_seq_lengths_kv": seq_lens.to("cpu").tolist()}
-                    ]
-                )
+                lengths = seq_lens.to("cpu").tolist()
+                # Right-aligned causal verification needs a full query window
+                # even on padding rows. Leave the shared padding contract alone.
+                if padded_bs > bs and self.max_tokens_per_req > 1:
+                    lengths[bs:] = [self.max_tokens_per_req] * (padded_bs - bs)
+                graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
             if self._expert_load_rows is not None:
                 # Every rank replays the same padded batch; the live rows are
                 # the DP-gathered live counts (this rank's own without DP).
