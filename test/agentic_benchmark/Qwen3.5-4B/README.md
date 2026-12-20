@@ -81,6 +81,7 @@ The pool size is per engine. Two layouts use the same two chips:
 | --- | --- | --- |
 | `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
 | `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | The same engine with decode NPU graphs |
+| `attn_tp2_graph_lookup` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --speculative-algorithm PROMPT_LOOKUP --speculative-num-steps 3 --speculative-num-draft-tokens 4` | [Request-local prompt lookup](PROMPT_LOOKUP.md) with greedy target verification. |
 | `attn_tp2_graph_mixed` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --enable-mixed-batch` | Experimental mixed prefill/decode, graph replay only for pure decode |
 | `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
 
