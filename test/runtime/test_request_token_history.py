@@ -315,7 +315,10 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
     executor.runtime_states = runtime
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(forward=lambda ctx, **kwargs: None)
+    executor.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(requires_request_token_history=True),
+        forward=lambda ctx, **kwargs: None,
+    )
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = SimpleNamespace(
         idle_forward_global_num_tokens=lambda tokens, bs: [tokens, bs],
@@ -337,3 +340,17 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
         )
     )
     assert len(draft_calls) == 2
+
+
+def test_prompt_lookup_history_is_private_to_drafter():
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.input_buffers = _input_buffers()
+    executor.runtime_states = _runtime_states(8)
+    executor.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(requires_request_token_history=False)
+    )
+    assert "request_token_history" not in executor._model_input_kwargs(
+        1, 1, slice(0, 1)
+    )

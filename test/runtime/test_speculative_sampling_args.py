@@ -136,3 +136,20 @@ def test_cli_flags_parse():
     ns = parser.parse_args(["--model", "x"])
     assert ns.enable_speculative_sampling is False
     assert ns.spec_reject_draft_prob_threshold == 2.0
+
+
+def test_prompt_lookup_uses_the_target_without_a_checkpoint():
+    from tokenspeed.runtime.execution.drafter import get_drafter_impl
+    from tokenspeed.runtime.execution.drafter.prompt_lookup import PromptLookup
+
+    kwargs = dict(
+        model="x", speculative_algorithm="PROMPT_LOOKUP", sampling_backend="greedy"
+    )
+    args = ServerArgs(**kwargs, speculative_num_steps=3)
+    assert args.speculative_num_draft_tokens == 4
+    assert args.speculative_draft_model_path is None
+    assert get_drafter_impl(args.speculative_algorithm, None) is PromptLookup
+    with pytest.raises(ValueError, match="draft model"):
+        ServerArgs(**kwargs, speculative_draft_model_path="draft")
+    with pytest.raises(ValueError, match="greedy"):
+        ServerArgs(**{**kwargs, "sampling_backend": "flashinfer"})

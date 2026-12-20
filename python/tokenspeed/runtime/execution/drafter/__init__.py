@@ -48,7 +48,7 @@ __all__ = [
 ]
 
 #: Algorithms the in-tree resolution below serves.
-_IN_TREE_ALGORITHMS = frozenset({"EAGLE3", "MTP", "DFLASH", "DSPARK"})
+_IN_TREE_ALGORITHMS = frozenset({"PROMPT_LOOKUP", "EAGLE3", "MTP", "DFLASH", "DSPARK"})
 
 
 @dataclass
@@ -197,12 +197,14 @@ def require_plugin_draft_checkpoint(server_args: ServerArgs) -> None:
     )
 
 
-def get_drafter_impl(spec_algo: str, model: torch.nn.Module) -> type[BaseDrafter]:
+def get_drafter_impl(
+    spec_algo: str, model: torch.nn.Module | None
+) -> type[BaseDrafter]:
     """Resolve the drafter class for ``spec_algo`` and a loaded draft model.
 
     Args:
         spec_algo: The speculative algorithm name from server args.
-        model: The loaded draft model; some algorithms route on its class.
+        model: The loaded draft model, or None for prompt lookup.
 
     Returns:
         The ``BaseDrafter`` subclass to instantiate (not an instance).
@@ -216,6 +218,10 @@ def get_drafter_impl(spec_algo: str, model: torch.nn.Module) -> type[BaseDrafter
             return plugin.default
 
     validate_drafter_algorithm(spec_algo)
+    if spec_algo == "PROMPT_LOOKUP":
+        from tokenspeed.runtime.execution.drafter.prompt_lookup import PromptLookup
+
+        return PromptLookup
 
     # Imports are local: drafter modules pull in kernel ops and model code,
     # and this package init must stay importable from lightweight contexts.
