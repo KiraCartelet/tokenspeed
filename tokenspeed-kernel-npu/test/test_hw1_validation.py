@@ -332,9 +332,9 @@ class HomeworkValidation(unittest.TestCase):
     def test_gdn_verify_every_prefix_matches_single_steps(self):
         from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
 
-        for heads in (16, 24):
+        for heads, steps in ((16, 4), (16, 8), (24, 8)):
             # A padded sequence and a different read page per live sequence.
-            batch, steps = 3, 4
+            batch = 3
 
             def rand(*shape):
                 return torch.randn(*shape, dtype=torch.bfloat16, device="npu")
@@ -342,10 +342,10 @@ class HomeworkValidation(unittest.TestCase):
             packed = rand(batch, steps, 16 + heads, 128)
             q, k, v = packed.split([8, 8, heads], dim=2)
             a, b = rand(batch, steps, 2 * heads).chunk(2, dim=-1)
-            pool = rand(16, heads, 128, 128).float()
+            pool = torch.randn(4 + batch * steps, heads, 128, 128, device="npu")
             reference = pool.clone()
             reads = torch.tensor([2, 0, -1], dtype=torch.int32, device="npu")
-            writes = torch.arange(4, 16, dtype=torch.int32, device="npu").view(
+            writes = torch.arange(4, len(pool), dtype=torch.int32, device="npu").view(
                 batch, steps
             )
             config = dict(
@@ -367,6 +367,33 @@ class HomeworkValidation(unittest.TestCase):
                 tree_ancestors=None,
                 **config,
             )
+            # A real page stride and FP32 values from prefill exercise the
+            # direct read. A future rejected prefix must never reach the pool.
+            pages = torch.stack((reference[:4], reference[:4]), dim=1)
+            before = pages.clone()
+            prefixes = torch.zeros(
+                (batch, steps, heads, 128, 128), dtype=torch.bfloat16, device="npu"
+            )
+            staged = gdn_decode_mtp(
+                q,
+                k,
+                v,
+                a=a,
+                b=b,
+                initial_state=pages[:, 1],
+                initial_state_indices=reads,
+                output_state_indices=None,
+                disable_state_update=True,
+                intermediate_states_buffer=prefixes,
+                tree_ancestors=None,
+                **config,
+            )
+            torch.testing.assert_close(staged, actual, atol=0, rtol=0)
+            torch.testing.assert_close(pages, before, atol=0, rtol=0)
+            torch.testing.assert_close(
+                prefixes[:-1].float(), pool[4:].view_as(prefixes)[:-1], atol=0, rtol=0
+            )
+            self.assertEqual(prefixes[-1].count_nonzero().item(), 0)
             expected = []
             for i in range(steps):
                 at = slice(i, i + 1)
@@ -389,6 +416,47 @@ class HomeworkValidation(unittest.TestCase):
                 actual, torch.cat(expected, dim=1), atol=0, rtol=0
             )
             torch.testing.assert_close(pool, reference, atol=0, rtol=0)
+
+    def test_gdn_commit_only_accepted_prefix_per_state_group(self):
+        from tokenspeed_kernel.ops.kvcache.triton import (
+            commit_gdn_prefixes,
+            state_verify_commit_rows,
+        )
+
+        def ids(values, dtype=torch.int32):
+            return torch.tensor(values, dtype=dtype, device="npu")
+
+        width = 8
+        states = torch.randn(
+            2, 4, width, 2, 128, 128, dtype=torch.bfloat16, device="npu"
+        )
+        pages = torch.randn(6, 3, 2, 128, 128, device="npu")
+        expected = pages.cpu()
+        accepted = [1, width, 3, 0]
+        destinations = [[5, 3, 2, 0], [1, 2, 4, 0]]
+        src, dst = torch.empty((2, 8), dtype=torch.int32, device="npu").unbind()
+        state_verify_commit_rows(
+            ids(accepted),
+            ids(destinations),
+            src,
+            dst,
+            verify_width=width,
+            num_layers=2,
+            group_indices=ids([1, 0], torch.int64),
+        )
+        commit_gdn_prefixes(
+            ids([layer.data_ptr() for layer in states], torch.uint64),
+            ids([pages[:, i].data_ptr() for i in range(2)], torch.uint64),
+            src,
+            dst,
+            dst_row_strides=ids([pages.stride(0)] * 2, torch.int64),
+            row_elements=2 * 128 * 128,
+        )
+        for layer in range(2):
+            for request, step in enumerate(accepted[:3]):
+                page = destinations[1 - layer][request]
+                expected[page, layer] = states[layer, request, step - 1].cpu().float()
+        torch.testing.assert_close(pages.cpu(), expected, atol=0, rtol=0)
 
     def test_paged_verify_is_causal_across_page_boundary(self):
         q = torch.randn(2, 4, 8, 256).bfloat16().npu()
@@ -439,6 +507,38 @@ class HomeworkValidation(unittest.TestCase):
         )
         torch.testing.assert_close(dst[0, 0], src[0, 1], atol=0, rtol=0)
         torch.testing.assert_close(dst[1, 1], src[1, 0], atol=0, rtol=0)
+
+    def test_lookup_suffix_across_vector_boundaries(self):
+        from tokenspeed_kernel.ops.sampling.prompt_lookup import prompt_lookup
+
+        def ids(values):
+            return torch.tensor(values, dtype=torch.int32, device="npu")
+
+        # Include the last lane of the head, two block edges and a second
+        # pass over the same partition. Stale tokens beyond end must lose.
+        positions = [1, 6, 7, 8, 1031, 1032, 16392]
+        size = 16416
+        history = torch.full((len(positions), size), 41, dtype=torch.int32)
+        expected = []
+        for i, pos in enumerate(positions):
+            history[i, pos - 1 : pos + 3] = torch.tensor([7, 9, 21, 22])
+            history[i, pos + 4 : pos + 8] = torch.tensor([7, 9, 31, 32])
+            expected.append([9, 21, 22])
+        batch = len(positions)
+        actual = prompt_lookup(
+            history.npu(),
+            ids([p + 3 for p in positions]),
+            ids(range(batch)).long(),
+            ids([1] * batch).bool(),
+            ids(range(batch + 1)),
+            ids([7] * batch),
+            ids([9] * batch),
+            ids([1] * batch),
+            num_extends=batch,
+            prefill_outputs=batch,
+            width=3,
+        )
+        self.assertEqual(actual.cpu().tolist(), expected)
 
     def test_prompt_lookup_accepted_prefix_and_padding(self):
         from tokenspeed_kernel.ops.sampling.prompt_lookup import prompt_lookup

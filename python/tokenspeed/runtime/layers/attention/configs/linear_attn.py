@@ -29,7 +29,7 @@ have no such component.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -65,6 +65,8 @@ class LinearAttnConfig(AttnComponentSpec):
     # Resolved by the GDN cache recipe after checking the engine option,
     # verify width, device, and registered kernel support.
     replay_ssm: bool = False
+    # The cache recipe and backend must agree on the shape of verify scratch.
+    stage_bf16_prefixes: bool = field(init=False, default=False)
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
     # Whether that workspace exists: Mamba2 rebuilds a branch's state by replaying its ancestors instead.

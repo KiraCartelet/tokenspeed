@@ -59,6 +59,7 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        linear_attn.stage_bf16_prefixes = self._stage_bf16_prefixes
 
     # ---- layer vocabulary ----
 
@@ -262,6 +263,20 @@ class QwenGDNRecipe(CacheRecipe):
         )
 
     @cached_property
+    def _stage_bf16_prefixes(self) -> bool:
+        # Ascend's GDN chain rounds every update to BF16 before the next
+        # step. Its prefixes need neither an FP32 copy nor a seed row.
+        return (
+            self.family == "qwen_gdn"
+            and not self.num_draft_layers
+            and self.attn_config.speculative_num_draft_tokens > 1
+            and str(self.attn_config.device).partition(":")[0] == "npu"
+            and self.attn_config.dtype == torch.bfloat16
+            and self.attn_config.component(LinearAttnConfig) is not None
+            and self._state_shapes[3] == cache_dtype_name(torch.float32)
+        )
+
+    @cached_property
     def replay_ssm(self) -> bool:
         """Whether the GDN backend replays the SSM state instead of staging it."""
         if (
@@ -292,9 +307,18 @@ class QwenGDNRecipe(CacheRecipe):
             and self.attn_config.speculative_num_draft_tokens <= 1
         ):
             return 0
-        verify_rows = self.attn_config.max_bs * (
-            int(self.server_args.speculative_num_draft_tokens) + 1
-        )
+        width = int(self.server_args.speculative_num_draft_tokens)
+        verify_rows = self.attn_config.max_bs * (width + 1)
+        if self._stage_bf16_prefixes:
+            conv, conv_dtype, ssm, _ = self._state_shapes
+            layers = len(self.attn_config.component(LinearAttnConfig).layer_ids)
+            return layers * (
+                verify_rows * math.prod(conv) * cache_dtype_bytes(conv_dtype)
+                + self.attn_config.max_bs
+                * width
+                * math.prod(ssm)
+                * torch.bfloat16.itemsize
+            )
         # Replay reconstructs the ssm state, so only the conv checkpoint is
         # staged; the backend reads the same decision off the linear component.
         staged = verify_rows * sum(

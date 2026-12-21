@@ -204,15 +204,16 @@ if current_platform().is_npu:
         intermediate_states_buffer: torch.Tensor | None,
         tree_ancestors: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Run gdn_decode_mtp on a chain with disjoint scratch destinations."""
+        """Verify into indexed pages or a dense buffer with a read-only pool."""
+        staged = intermediate_states_buffer is not None
         if (
             tree_ancestors is not None
-            or disable_state_update
-            or intermediate_states_buffer is not None
-            or output_state_indices is None
+            or disable_state_update != staged
+            or (output_state_indices is None) != staged
         ):
             raise NotImplementedError(
-                "Ascend GDN verify requires disjoint chain output pages"
+                "Ascend GDN requires a chain with indexed outputs or read-only "
+                "verification with a prefix buffer"
             )
         return gdn_decode(
             q,
@@ -225,6 +226,7 @@ if current_platform().is_npu:
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
             output_state_indices=output_state_indices,
+            intermediate_states_buffer=intermediate_states_buffer,
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
         )

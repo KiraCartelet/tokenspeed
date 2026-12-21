@@ -684,6 +684,101 @@ def copy_state_rows(
         )
 
 
+@triton.jit(do_not_specialize=["batch_size", "first_row"])
+def _commit_gdn_prefixes(
+    Prefixes,
+    Pages,
+    SrcRows,
+    DstRows,
+    DstStrides,
+    batch_size,
+    first_row,
+    ELEMENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = first_row + tl.program_id(0)
+    dst = tl.load(DstRows + row).to(tl.int64)
+    if dst <= 0:
+        return
+    layer = row // batch_size
+    request = row % batch_size
+    # state_verify_commit_rows counts one convolution seed per request.
+    # req * (T + 1) + accepted -> req * T + (accepted - 1).
+    src = tl.load(SrcRows + row).to(tl.int64) - request - 1
+    prefixes = tl.cast(tl.load(Prefixes + layer), tl.pointer_type(tl.bfloat16))
+    pages = tl.cast(tl.load(Pages + layer), tl.pointer_type(tl.float32))
+    stride = tl.load(DstStrides + layer)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    state = tl.load(prefixes + src * ELEMENTS + col, col < ELEMENTS, other=0)
+    tl.store(pages + dst * stride + col, state.to(tl.float32), col < ELEMENTS)
+
+
+def commit_gdn_prefixes(
+    prefix_addresses: torch.Tensor,
+    page_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    *,
+    dst_row_strides: torch.Tensor,
+    row_elements: int,
+) -> None:
+    """Expand only the accepted BF16 prefix of each request into its FP32 page.
+
+    Args:
+        prefix_addresses: Per-layer uint64 addresses of dense [B, T, ...] states.
+        page_addresses: Per-layer uint64 addresses of FP32 page zero.
+        src_rows: Layer-major source indices from state_verify_commit_rows,
+            including its seed row in the numbering.
+        dst_rows: Destination pages from the same call. Skip null and negative pages.
+        dst_row_strides: Per-layer FP32 page strides in elements, as int64.
+        row_elements: Number of state elements in a single prefix.
+    """
+    total = src_rows.numel()
+    if total == 0:
+        return
+    layers = prefix_addresses.numel()
+    if (
+        layers == 0
+        or total % layers
+        or row_elements <= 0
+        or page_addresses.numel() != layers
+        or dst_row_strides.numel() != layers
+        or dst_rows.numel() != total
+        or prefix_addresses.dtype != torch.uint64
+        or page_addresses.dtype != torch.uint64
+        or dst_row_strides.dtype != torch.int64
+        or src_rows.dtype != torch.int32
+        or dst_rows.dtype != torch.int32
+        or any(
+            not t.is_contiguous() or t.device != src_rows.device
+            for t in (
+                prefix_addresses,
+                page_addresses,
+                src_rows,
+                dst_rows,
+                dst_row_strides,
+            )
+        )
+    ):
+        raise ValueError("Invalid GDN prefix or page tables")
+    block = 16384
+    chunks = triton.cdiv(row_elements, block)
+    # Ascend caps the product of the grid dimensions across all layers.
+    limit = 65535 // chunks
+    for first in range(0, total, limit):
+        _commit_gdn_prefixes[(min(total - first, limit), chunks)](
+            prefix_addresses,
+            page_addresses,
+            src_rows,
+            dst_rows,
+            dst_row_strides,
+            total // layers,
+            first,
+            row_elements,
+            block,
+        )
+
+
 @triton.jit(do_not_specialize=["batch_size"])
 def _state_verify_commit_rows_kernel(
     accepted_ptr,

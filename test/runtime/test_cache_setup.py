@@ -484,7 +484,9 @@ def _tiny_linear_attn():
     )
 
 
-@pytest.mark.parametrize("device,width", [("cpu", 1), ("npu", 1), ("npu", 4)])
+@pytest.mark.parametrize(
+    "device,width", [("cpu", 1), ("cpu", 4), ("npu", 1), ("npu", 4), ("npu", 8)]
+)
 def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(
     device: str, width: int
 ) -> None:
@@ -515,10 +517,10 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(
             prefix_granularity=128, device=device, speculative_num_draft_tokens=width
         ),
     )
-    # Lookup has no draft layers. Each target layer still needs an initial
-    # state and one row per possible accepted length.
-    row_bytes = 4096 * 3 * 2 + 16 * 128 * 128 * 4
-    workspace = 24 * config.max_bs * (width + 1) * row_bytes if width > 1 else 0
+    # Ascend reads the FP32 seed in place and stages only rounded prefixes.
+    conv_bytes = (width + 1) * 4096 * 3 * 2
+    ssm_bytes = (width * 2 if device == "npu" else (width + 1) * 4) * 16 * 128 * 128
+    workspace = 24 * config.max_bs * (conv_bytes + ssm_bytes) if width > 1 else 0
     setup = prepare_cache_setup(
         family="qwen_gdn",
         server_args=SimpleNamespace(

@@ -1158,8 +1158,18 @@ from slowest to fastest. For logical `[channels, history]`, order `(1, 0)`
 puts each time step in one contiguous vector. The page stride, offsets,
 transfer sizes and logical shape stay fixed. Host L2 copies these bytes
 unchanged. The prefill kernels restore the requested windows and write
-aligned checkpoints directly into their pages. Speculative verification
-keeps row-major storage for its raw copies to row-major scratch.
+aligned checkpoints directly into their pages. Verification preserves the
+physical channel order in its dense convolution scratch, including one
+initial window per request.
+
+For model-free Ascend GDN verification with BF16 activations and an FP32
+pool, each layer reads the committed recurrent page directly. The page
+remains immutable through sampling. The recurrence already rounds to BF16
+between positions, so its temporary buffer holds just the `T` rounded
+prefixes per request. A single batched commit widens the accepted prefix
+into the scheduler-selected FP32 page. Convolution and recurrence use the
+same accepted length, with one fewer seed row per request in recurrent
+scratch. No speculative state enters the prefix cache or Host L2.
 
 Nemotron-H's Mamba2 runs are four or five layers
 long, so its recipe deals state layers round-robin instead and splits the

@@ -62,6 +62,7 @@ from tokenspeed_kernel.ops.attention.kda.triton import (
     verify_state_blocks,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
+    commit_gdn_prefixes,
     compact_window_rows,
     copy_state_rows,
     state_verify_commit_rows,
@@ -499,6 +500,12 @@ class MambaAttnBackend(AttentionBackend):
         self._state_layer_geometry: _StateLayerGeometry = ()
         linear_attn = config.component(LinearAttnConfig)
         self.replay_ssm = linear_attn is not None and bool(linear_attn.replay_ssm)
+        self._stage_bf16_prefixes = (
+            linear_attn is not None and linear_attn.stage_bf16_prefixes
+        )
+        self._verify_reads_committed_recurrent_state = (
+            self._verify_reads_committed_recurrent_state or self._stage_bf16_prefixes
+        )
         self._gdn_replay: _GDNReplayWorkspace | None = None
         # ReplaySSM tree verify: node states shared by all layers; payload addresses for the commit.
         self.draft_tree = linear_attn is not None and bool(linear_attn.draft_tree)
@@ -749,6 +756,9 @@ class MambaAttnBackend(AttentionBackend):
         """Lazily allocate graph-stable verify scratch and replay inputs."""
         max_bs = max(len(self.query_start_loc_list), bs)
         rows_needed = max_bs * (draft_token_num + 1)
+        ssm_rows = (
+            max_bs * draft_token_num if self._stage_bf16_prefixes else rows_needed
+        )
         scratch = self._verify_scratch
         if scratch is not None and next(iter(scratch.values()))[0].shape[0] >= (
             rows_needed
@@ -774,8 +784,10 @@ class MambaAttnBackend(AttentionBackend):
                     None
                     if self.replay_ssm
                     else torch.zeros(
-                        (rows_needed, *ssm.shape[1:]),
-                        dtype=ssm.dtype,
+                        (ssm_rows, *ssm.shape[1:]),
+                        dtype=(
+                            torch.bfloat16 if self._stage_bf16_prefixes else ssm.dtype
+                        ),
                         device=ssm.device,
                     )
                 ),
@@ -1130,6 +1142,15 @@ class MambaAttnBackend(AttentionBackend):
                 draft_token_num=draft_token_num,
                 geometry=replay.geometry,
                 state_dtype=replay.state_dtype,
+            )
+        elif self._stage_bf16_prefixes:
+            commit_gdn_prefixes(
+                copy_tables["ssm_scratch"],
+                copy_tables["ssm_comp"],
+                src_tiled,
+                dst_rows,
+                dst_row_strides=copy_tables["ssm_element_stride"],
+                row_elements=copy_tables["ssm_bytes"] // torch.float32.itemsize,
             )
         else:
             copy_state_rows(
@@ -2638,11 +2659,15 @@ class MambaAttnBackend(AttentionBackend):
         b_b = b.view(batch_size, draft_token_num, -1)
 
         intermediate_states = None
-        if self.replay_ssm:
+        if self.replay_ssm or self._stage_bf16_prefixes:
             initial_state = ssm_comp
             initial_indices = state_in_blocks[:batch_size]
             output_state_indices = None
-            if self._tree_node_states is not None:
+            if self._stage_bf16_prefixes:
+                intermediate_states = ssm_scratch[: batch_size * draft_token_num].view(
+                    batch_size, draft_token_num, *ssm_comp.shape[1:]
+                )
+            elif self._tree_node_states is not None:
                 intermediate_states = self._tree_node_states[:batch_size]
         else:
             initial_state = ssm_scratch
@@ -2675,7 +2700,7 @@ class MambaAttnBackend(AttentionBackend):
             tree_ancestors=self._verify_ancestors(
                 batch_size, draft_token_num, num_value_heads
             ),
-            disable_state_update=self.replay_ssm,
+            disable_state_update=self.replay_ssm or self._stage_bf16_prefixes,
             solution=mtp_solution,
         ).reshape(1, seq_len, num_value_heads, head_v_dim)
 

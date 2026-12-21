@@ -452,10 +452,11 @@ def gdn_decode_mtp(
             ``initial_state_indices``.
         use_qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         intermediate_states_buffer: Optional batch-scoped ``[B, T,
-            num_v_heads, head_v_dim, head_dim]`` (K-last, same dtype as
-            ``initial_state``) buffer that receives every step's post-update
-            state at ``buffer[i_n, step]`` (for a ReplaySSM tree, only the
-            branch points' states).
+            num_v_heads, head_v_dim, head_dim]`` K-last buffer that receives
+            every step's post-update state at ``buffer[i_n, step]`` (only
+            branch points for a ReplaySSM tree). It uses the dtype of
+            ``initial_state`` except on Ascend, where chains store the BF16
+            state passed to the next step and leave the FP32 pool unchanged.
         output_state_indices: Optional per-token state-pool destinations shaped
             ``[B, T]`` with dtype ``torch.int32``. When provided, each
             post-update state ``h_{t+1}`` is written directly to

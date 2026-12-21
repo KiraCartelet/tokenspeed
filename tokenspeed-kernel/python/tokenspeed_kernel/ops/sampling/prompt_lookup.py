@@ -70,6 +70,31 @@ def _append_inputs(
 
 
 @triton.jit
+def _suffix_score(
+    history,
+    end,
+    root,
+    block,
+    CAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HEAD: tl.constexpr,
+):
+    pos = block + tl.arange(0, BLOCK)
+    match = tl.load(history + pos, pos < end, -1) == root
+    rank = tl.full((BLOCK,), 0, tl.int32)
+    # Longer suffixes win, with recency breaking ties. Only the first
+    # eight positions can cross the slot boundary. Clamping all offsets
+    # would turn the six contiguous reads per block into gathers on Ascend.
+    for d in tl.static_range(1, 7):
+        needle = tl.load(history + tl.maximum(end - d, 0))
+        offset = tl.maximum(pos - d, 0) if HEAD else pos - d
+        earlier = tl.load(history + offset, pos < end, -1)
+        match = match & (pos >= d) & (needle == earlier)
+        rank = tl.where(match, d * CAP + pos, rank)
+    return tl.max(rank, 0)
+
+
+@triton.jit
 def _lookup_blocks(
     History,
     Slots,
@@ -86,20 +111,11 @@ def _lookup_blocks(
     root = tl.load(Roots + row)
     history = History + tl.load(Slots + row).to(tl.int64) * CAP
     best = 0
-    for block in range(part * BLOCK, end, PARTS * BLOCK):
-        pos = block + tl.arange(0, BLOCK)
-        match = tl.load(history + pos, pos < end, -1) == root
-        rank = tl.full((BLOCK,), 0, tl.int32)
-        # Rank by suffix length (2..7 tokens), then by recency. All
-        # comparisons stop at the accepted frontier, even on slot reuse.
-        for d in tl.static_range(1, 7):
-            needle = tl.load(history + tl.maximum(end - d, 0))
-            earlier = tl.load(
-                history + tl.maximum(pos - d, 0), (pos >= d) & (pos < end), -1
-            )
-            match = match & (needle == earlier)
-            rank = tl.where(match, d * CAP + pos, rank)
-        best = tl.maximum(best, tl.max(rank, 0))
+    if (part == 0) & (end > 0):
+        best = _suffix_score(history, end, root, 0, CAP, 8, True)
+    for block in range(8 + part * BLOCK, end, PARTS * BLOCK):
+        score = _suffix_score(history, end, root, block, CAP, BLOCK, False)
+        best = tl.maximum(best, score)
     tl.store(Scores + row * PARTS + part, best)
 
 

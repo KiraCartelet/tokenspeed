@@ -343,7 +343,7 @@ def _decode_step(
         rounded = state.to(tl.bfloat16)
         if STAGE:
             dense = ((row * HV + vh) * DV + rows[:, None]) * DK + cols[None, :]
-            tl.store(Next + dense, rounded, valid)
+            tl.store(Next + dense, rounded, valid & (live >= 0))
         else:
             dest = tl.load(Writes + row).to(tl.int64)
             tl.store(
@@ -443,6 +443,7 @@ def gdn_decode(
     output_state_indices: torch.Tensor | None,
     scale: float | None,
     use_qk_l2norm: bool,
+    intermediate_states_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run decode or chain verification and update selected K-last pages.
 
@@ -451,8 +452,9 @@ def gdn_decode(
     round to BF16, with FP32 arithmetic inside each step.
     Negative read rows produce zero output and never write; negative write
     rows suppress writeback. Single steps may reuse read rows by passing
-    None. Chains require disjoint [batch, steps] scratch rows that cannot
-    overlap any read row. Scale=None uses
+    None. Chains take disjoint [batch, steps] scratch rows, or a contiguous
+    BF16 intermediate_states_buffer [batch, steps, value_heads, value_width,
+    key_width] to receive prefixes without modifying the pool. Scale=None uses
     key_width**-0.5. Returns [batch, steps, value_heads, value_width] BF16 output.
     """
     batch, steps, heads, width = q.shape
@@ -474,11 +476,22 @@ def gdn_decode(
         raise ValueError("Invalid GDN decode gate shapes")
     if A_log.shape != (value_heads,) or dt_bias.shape != A_log.shape:
         raise ValueError("Invalid GDN decay parameter shapes")
-    if steps > 1:
-        # Verify writes a disjoint scratch row for every prefix. The scheduler
-        # publishes only the accepted row after target sampling.
-        if writes.shape != (batch, steps):
-            raise ValueError("Verify requires a separate destination for each prefix")
+    if intermediate_states_buffer is not None:
+        if (
+            steps == 1
+            or output_state_indices is not None
+            or initial_state.dtype != torch.float32
+            or intermediate_states_buffer.shape
+            != (batch, steps, *initial_state.shape[1:])
+            or intermediate_states_buffer.device != q.device
+            or intermediate_states_buffer.dtype != torch.bfloat16
+            or not intermediate_states_buffer.is_contiguous()
+        ):
+            raise ValueError(
+                "Expected dense BF16 chain prefixes and a read-only FP32 pool"
+            )
+    elif steps > 1 and writes.shape != (batch, steps):
+        raise ValueError("Verify requires a separate destination for each prefix")
     if initial_state_indices.shape != (batch,) or (
         steps == 1 and writes.shape != (batch,)
     ):
@@ -489,14 +502,12 @@ def gdn_decode(
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     # A write page may be another row's source. Stage the new states for a
     # multi-row remap rather than synchronizing to inspect indices on the CPU.
-    stage = batch > 1 and steps == 1
-    scratch = (
-        torch.empty(
+    remap = batch > 1 and steps == 1
+    scratch = intermediate_states_buffer
+    if remap:
+        scratch = torch.empty(
             (batch, value_heads, value_width, width), dtype=q.dtype, device=q.device
         )
-        if stage
-        else out
-    )
     bv = (
         64
         if (steps > 1 and width == 128)
@@ -517,7 +528,7 @@ def gdn_decode(
         initial_state,
         reads,
         writes,
-        scratch,
+        scratch if scratch is not None else out,
         out,
         *q.stride(),
         *k.stride(),
@@ -531,12 +542,12 @@ def gdn_decode(
         value_width,
         width**-0.5 if scale is None else scale,
         use_qk_l2norm,
-        stage,
+        scratch is not None,
         steps,
         triton.next_power_of_2(width),
         bv,
         enable_fp_fusion=False,
     )
-    if stage:
+    if remap:
         scatter_recurrent_state(initial_state, scratch, reads, writes, remap=False)
     return out
