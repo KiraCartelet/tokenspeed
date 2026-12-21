@@ -21,8 +21,7 @@
 """Rebuild the four-model tables after verifying raw evidence."""
 
 import hashlib
-
-from examples.homework5_quantization.analyze import MODELS, ROOT, analyze
+from test.agentic_benchmark.qwen35_quantization.analyze import MODELS, ROOT, analyze
 
 out = []
 

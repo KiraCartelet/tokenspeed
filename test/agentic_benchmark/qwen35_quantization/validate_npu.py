@@ -24,13 +24,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+from test.agentic_benchmark.qwen35_quantization.ascend_kernel import SIGNATURE
+from test.agentic_benchmark.qwen35_quantization.quantize import (
+    dequantize_rows,
+    quantize_rows,
+)
 
 import torch
 import torch_npu
 from tokenspeed_kernel.selection import select_kernel
-
-from examples.homework5_quantization.ascend_kernel import SIGNATURE
-from examples.homework5_quantization.quantize import dequantize_rows, quantize_rows
 
 
 def main():
@@ -41,7 +43,7 @@ def main():
         p.error("Set assigned ASCEND_RT_VISIBLE_DEVICES explicitly")
     torch.set_num_threads(2)
     torch.manual_seed(42)
-    kernel = select_kernel("homework5", "w8a16", SIGNATURE, solution="ascend")
+    kernel = select_kernel("qwen35_mlp", "w8a16", SIGNATURE, solution="ascend")
     results = []
     with Path(args.output).open("x") as f, torch.inference_mode():
         for m, k, n in [

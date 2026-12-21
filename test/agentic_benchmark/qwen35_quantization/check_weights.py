@@ -23,16 +23,15 @@
 import argparse
 import json
 from pathlib import Path
-
-import torch
-from safetensors import safe_open
-
-from examples.homework5_quantization.quantize import (
+from test.agentic_benchmark.qwen35_quantization.quantize import (
     dequantize_rows,
     is_mlp_weight,
     quantize_rows,
 )
-from examples.homework5_quantization.workloads import sha256
+from test.agentic_benchmark.qwen35_quantization.workloads import sha256
+
+import torch
+from safetensors import safe_open
 
 
 def main():

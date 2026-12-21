@@ -1,5 +1,7 @@
 # 作业四 · Agent 双轮回放
 
+四模型量化与缓存扩容对照见 [Qwen3.5 W8A16 与 KV/GDN 缓存实验](../../test/agentic_benchmark/qwen35_quantization/README.md)。该实验使用固定历史回放，独立于下方的双轮工具调用评测。
+
 在配置好 CANN、项目 venv 与 models/Qwen3.5-* 的服务器从仓库根目录执行
 `bash examples/homework4/run.sh 0,1 artifacts/hw4-new`。
 每个输出目录只用于一次运行，原始 JSONL 保留实际输入、输出 token 和流式到达时间。

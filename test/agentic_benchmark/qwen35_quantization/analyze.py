@@ -27,7 +27,7 @@ import re
 import statistics
 from pathlib import Path
 
-ROOT = Path(os.environ.get("HW5_RESULTS", ".")).resolve()
+ROOT = Path(os.environ.get("QWEN35_QUANT_RESULTS", ".")).resolve()
 # Per-rank MLP savings, block MiB, tokens per block, converted projections.
 MODELS = {
     "08": (131899392, 6, 1024, 48),

@@ -33,15 +33,15 @@ SIGNATURE = format_signature(
 
 
 @register_kernel(
-    "homework5",
+    "qwen35_mlp",
     "w8a16",
-    name="ascend_homework5_w8a16",
+    name="ascend_qwen35_mlp_w8a16",
     solution="ascend",
     capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
     signatures={SIGNATURE},
     priority=Priority.PLUGIN,
 )
-def ascend_homework5_w8a16(x, weight, scale, bias):
+def ascend_qwen35_mlp_w8a16(x, weight, scale, bias):
     """Multiply BF16 [M,K] by INT8 [K,N] with BF16 [N] scales.
 
     Bias is optional and is converted to FP32 as required for BF16 input.

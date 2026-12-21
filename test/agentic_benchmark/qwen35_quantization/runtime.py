@@ -29,12 +29,15 @@ import json
 import os
 from functools import partial
 from pathlib import Path
+from test.agentic_benchmark.qwen35_quantization.ascend_kernel import SIGNATURE
+from test.agentic_benchmark.qwen35_quantization.quantize import (
+    is_mlp_weight,
+    quantize_rows,
+)
 
 import torch
 from tokenspeed_kernel.selection import select_kernel
 
-from examples.homework5_quantization.ascend_kernel import SIGNATURE
-from examples.homework5_quantization.quantize import is_mlp_weight, quantize_rows
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 
 _installed = False
@@ -57,7 +60,7 @@ class WeightOnlyMethod(UnquantizedLinearMethod):
         q, self.scale = quantize_rows(layer.weight)
         # Retain the already-declared parameter, but release its BF16 storage.
         layer.weight.data = q.t().contiguous()
-        self.kernel = select_kernel("homework5", "w8a16", SIGNATURE, solution="ascend")
+        self.kernel = select_kernel("qwen35_mlp", "w8a16", SIGNATURE, solution="ascend")
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         with (self.evidence_dir / f"weights-{os.getpid()}.jsonl").open("a") as f:
             f.write(

@@ -26,8 +26,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
-
-from examples.homework5_quantization.workloads import (
+from test.agentic_benchmark.qwen35_quantization.workloads import (
     load_cases,
     model_manifest,
     render,
@@ -35,12 +34,12 @@ from examples.homework5_quantization.workloads import (
 )
 
 # multiprocessing spawn reimports this module in each scheduler worker.
-if "HW5_PRECISION" in os.environ:
-    from examples.homework5_quantization.runtime import install
+if "QWEN35_QUANT_PRECISION" in os.environ:
+    from test.agentic_benchmark.qwen35_quantization.runtime import install
 
     install(
-        precision=os.environ["HW5_PRECISION"],
-        evidence_dir=os.environ["HW5_EVIDENCE_DIR"],
+        precision=os.environ["QWEN35_QUANT_PRECISION"],
+        evidence_dir=os.environ["QWEN35_QUANT_EVIDENCE_DIR"],
     )
 
 
@@ -86,8 +85,8 @@ def main():
         < 1
     ):
         p.error("Counts and capacities must be positive")
-    if os.environ.get("HW5_PRECISION") != args.precision:
-        p.error("Set HW5_PRECISION to --precision before starting Python")
+    if os.environ.get("QWEN35_QUANT_PRECISION") != args.precision:
+        p.error("Set QWEN35_QUANT_PRECISION to --precision before starting Python")
     if args.host_cache == "off" and (args.host_gb != 0 or args.snapshot_gb != 0):
         p.error("Host-off requires both Host and snapshot budgets zero")
     if args.host_cache != "off" and (args.host_gb <= 0 or args.snapshot_gb <= 0):
@@ -179,14 +178,14 @@ def main():
             experiment_sources={
                 file.name: sha256(file) for file in Path(__file__).parent.glob("*.py")
             },
-            revision=os.environ.get("HW5_SOURCE_REVISION")
+            revision=os.environ.get("QWEN35_QUANT_SOURCE_REVISION")
             or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
             visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
         )
         engine = Engine(**config)
         try:
             if args.precision == "w8a16_mlp":
-                evidence = Path(os.environ["HW5_EVIDENCE_DIR"])
+                evidence = Path(os.environ["QWEN35_QUANT_EVIDENCE_DIR"])
                 weights = [
                     json.loads(line)
                     for path in evidence.glob("weights-*.jsonl")

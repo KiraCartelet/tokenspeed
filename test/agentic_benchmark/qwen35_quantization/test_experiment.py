@@ -21,17 +21,16 @@
 """CPU regression tests for quantization and experiment evidence integrity."""
 
 import json
-
-import pytest
-import torch
-
-from examples.homework5_quantization.quantize import (
+from test.agentic_benchmark.qwen35_quantization.quantize import (
     dequantize_rows,
     is_mlp_weight,
     quantize_rows,
 )
-from examples.homework5_quantization.summarize import compare, load_run
-from examples.homework5_quantization.workloads import load_cases
+from test.agentic_benchmark.qwen35_quantization.summarize import compare, load_run
+from test.agentic_benchmark.qwen35_quantization.workloads import load_cases
+
+import pytest
+import torch
 
 
 def test_zero_outlier_and_error_bound():
@@ -137,7 +136,7 @@ def test_changed_output_budget_rejected(tmp_path):
 
 
 def test_only_main_decoder_mlp():
-    from examples.homework5_quantization.quantize import is_mlp_weight
+    from test.agentic_benchmark.qwen35_quantization.quantize import is_mlp_weight
 
     for suffix in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
         module = f"layers.0.mlp.{suffix}"
@@ -147,7 +146,7 @@ def test_only_main_decoder_mlp():
 
 
 def test_cache_throughput_and_overlap():
-    from examples.homework5_quantization.analyze import metrics
+    from test.agentic_benchmark.qwen35_quantization.analyze import metrics
 
     requests = {
         i: dict(
