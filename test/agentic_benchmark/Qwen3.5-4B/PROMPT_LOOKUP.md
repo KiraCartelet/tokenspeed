@@ -41,13 +41,14 @@ accepted position.
    and recurrent rows for that same length. Rejected suffixes cannot become
    lookup history. There is no draft model or cross-request search.
 
-For a width of four, GDN scratch holds five rows per active capacity slot
-and layer, including the initial state. With BF16 convolution, FP32 SSM
+In the original four-position measurements below, GDN scratch held five
+rows per capacity slot and layer, including the initial state. With BF16 convolution, FP32 SSM
 storage and eight slots this is about 983 MiB per rank on 4B and 2,936 MiB
 on 27B, before allocator overhead. The recipe accounts for this workspace
 even when there are no draft layers. History adds four bytes per token
 of capacity per request slot. A fixed device-memory budget can therefore
 leave less room for KV. The tight token cap was held constant here.
+See [verification workspace](#verification-workspace) for the current Ascend layout.
 
 ## End-to-end comparison
 
@@ -234,3 +235,140 @@ draft checkpoint. Compare the per-layout entries in `summary.csv` and
 `turns.csv`. Use the last 189 completed chat requests in the server log
 for verification counts. Divide 127 by each logged `Accept_num_tokens_avg`
 and round to recover the number of verification steps for that request.
+
+## Verification workspace
+
+On the same SWE-Smith replay, four-position verification at `2a58d089`
+already includes prompt lookup, channel-contiguous convolution, two GDN
+groups, graph decode, TP2 and tight Host L2. With that baseline, **4B
+gains 8.3% at unchanged width**. Eight positions trade higher throughput
+for higher TTFT. **27B gains 18.2% with the opt-in block solve**.
+
+The earlier run on 4B spent about 25 s in append batches and 25 s in
+decode. These are dispatch intervals between successive forward calls
+after warmup. They include host and scheduling time. With roughly 87%
+of input tokens already cached, there are two substantial costs left.
+Verification writes states for candidates that may be rejected, and a
+turn still needs a scan of the newly appended text.
+
+### Keep only the states that verification can publish
+
+The Ascend recurrence reads the committed FP32 page in place. Its original
+FP32 update already rounded to BF16 before the next token. Store that
+rounded value for each prefix. After sampling, expand only the accepted
+row into the FP32 destination page. Convolution keeps its own seed row.
+For request `r`, width `T` and accepted length `a`, convolution selects
+`r * (T + 1) + a` and recurrence selects `r * T + a - 1`. KV advances by
+the same length. Neither cache precision nor Host L2 transfer format changes.
+
+| Per rank at eight slots, MiB | Original T=4 | New T=4 | Original T=8 | New T=8 |
+| --- | ---: | ---: | ---: | ---: |
+| 4B | 982.5 | 406.5 | 1768.5 | 808.5 |
+| 27B | 2936.25 | 1208.25 | 5285.25 | 2405.25 |
+
+These are payload sizes from the allocation recipe. Multiply layers and
+slots by `(T + 1) * conv_bytes + T * elements_per_state * 2` for the new
+layout. The original reserves `(T + 1)` FP32 states. Eight positions fit
+inside the previous four-position budget. A fixed token cap prevents the
+freed space from automatically becoming additional KV pages.
+
+The history kernel checks positions 0–7 separately. It can then read six
+shifted contiguous ranges without clamping every lane. The longest 2–7
+token match and most recent tie break stay unchanged.
+
+For attribution we replayed 64 fixed 4B prompts from turns 1, 3, 8 and 10
+of 16 sessions in batches of eight, with warm device prefixes and Host L2
+disabled. At width eight, original, state-only and state plus lookup runs
+took 10.414, 9.611 and 9.288 s (786.62, 852.34 and 882.03 tok/s).
+All input digests, cached lengths, 2,145 request-level verification steps
+and 8,192 output token IDs matched. This comparison holds width constant.
+It does not establish equality across widths or prefill algorithms.
+
+### Checkpoint-aligned block solve
+
+The optional Ascend kernel processes one 512–2048 token append with eight
+local Q/K heads and 24 value heads, each 128 elements wide. It requires
+BF16 inputs, Q/K normalization and FP32 matmul with HF32 disabled. Other
+cases keep the sequential scan. On a 40-vector-core device the sequential 27B tile
+layout has 48 work items per token, compared with 32 for 4B.
+
+Let `s_i` be the cumulative log decay in a block. For all positions in a
+64-token block, the delta vectors solve a unit lower triangular system.
+Its strict lower entries are `beta_i * exp(s_i - s_j) * dot(k_i, k_j)`
+for `j < i`. Solve for the input and incoming-state terms together.
+Only the carry between blocks is sequential. Up to 63 leading identity
+updates align the requested checkpoint to a block edge without reading
+the split back on the host. The final partial block also uses identity
+updates, so it leaves the live state at the last real token.
+
+The inverse starts with 2×2 diagonal blocks. For each adjacent pair with
+diagonal inverses A and D and lower-left coupling −X, the missing inverse
+block is D X A. Five merges cover 64 positions. A prototype based on
+powers of the entire lower triangle overflowed on repeated keys. Both
+models then emitted repeated punctuation. Those runs are excluded.
+Regression tests cover that input, a split at token 513, the continuation
+and untouched pool pages.
+
+On one rank the 24-head block solve took about 1.5 ms for 674 tokens
+and 3.0 ms for 2,048 tokens. The sequential scan took 2.8 and 8.5 ms.
+The corresponding temporary allocations peaked at about 97 and 262 MiB
+above the input allocation in the isolated block test. Peak allocator
+usage in the server can differ. On 4B the 674-token case slowed from
+1.41 to 1.57 ms. Enabling blocks only for long 4B appends measured
+550.22 tok/s, inside the range of the two sequential runs. We therefore
+keep 4B on the sequential scan.
+
+The block solve changes floating-point order. Across 140 comparisons
+using actual 4B layer inputs, the stable prototype's maximum absolute
+differences were 0.0078125 for BF16 outputs and 0.0000496 for FP32 state.
+
+For a separate 27B check, we replayed the same 16 first-turn inputs in
+two groups of eight with prefix caching disabled. Each prompt had
+4,000–4,002 tokens and each answer had 128. We alternated the order of
+the two solves between groups, holding eight-position verification fixed.
+The first generated token agreed on 16/16 prompts. Only 7/16 complete
+answers agreed, with the earliest difference at token 18. These results
+do not establish quality equivalence. Use the default sequential scan
+when exact replay is required.
+
+### Closed-loop results
+
+Each row has 16 sessions, 189 successful requests and 24,192 output
+tokens. The two models used separate fixed chip pairs. The same pair is
+used within each model below. Width includes the root. Steps sum the
+request-level verification counts. The repeat uses the public lookup8
+layout. All rows include greedy target verification and Host L2.
+
+| Model | State and lookup | Width | Prefill | Steps | Output tok/s | TTFT P50 / P95 ms | TPOT ms | Hit |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4B | Original | 4 | Sequential | 8,419 | 480.29 | 176.0 / 550.3 | 12.94 | 87.00% |
+| 4B | Original | 8 | Sequential | 5,963 | 500.65 | 234.0 / 635.3 | 11.69 | 86.96% |
+| 4B | New | 4 | Sequential | 8,183 | 520.33 | 173.2 / 546.4 | 11.80 | 86.95% |
+| 4B | New | 8 | Sequential | 5,743 | 554.69 | 208.5 / 748.4 | 10.91 | 87.08% |
+| 4B | New, repeat | 8 | Sequential | 5,515 | 546.11 | 225.5 / 620.9 | 10.54 | 86.79% |
+| 27B | Original | 4 | Sequential | 9,255 | 149.23 | 512.1 / 2363.0 | 40.29 | 87.03% |
+| 27B | Original | 8 | Sequential | 7,436 | 143.19 | 686.8 / 2347.0 | 40.06 | 86.98% |
+| 27B | New | 8 | Sequential | 6,972 | 162.34 | 530.0 / 2188.2 | 37.49 | 87.02% |
+| 27B | New | 8 | Block | 7,259 | 176.46 | 515.4 / 1457.7 | 34.22 | 87.03% |
+
+On 27B the block solve improves throughput by 8.7% over the new
+eight-position sequential run despite more verification steps. The
+follow-up TTFT P95 went from 1,038 to 1,144 ms even as overall P95 fell.
+On another pair, running the stable prototype first and sequential
+second gave 178.25 and 157.64 tok/s (+13.1%). The number of uncached
+tokens also changed (179,800 vs 183,449). The client appends actual
+model replies to later requests. Scheduling, accepted lengths and input
+text can change. These short runs do not measure tool accuracy or delays. The workload
+uses the same model revisions and tokenizer templates throughout.
+
+To reproduce with the matching model revision and local assets, run
+from the same benchmark directory. The kernel override is opt-in for
+the 27B experiment. The four-position layout keeps its original flags. The measurements
+precede the final changes to buffer lifetimes and null-page checks.
+
+```bash
+export SMG_TOKENSPEED_SERVICER_WARMUP=fast
+bash agentic_bench.sh --c8-only attn_tp2_graph_lookup_tightl2 attn_tp2_graph_lookup8_tightl2
+TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_GDN_CHUNK_PREFILL=ascend_gdn_block_prefill \
+  bash agentic_bench.sh --c8-only attn_tp2_graph_lookup8_tightl2
+```
