@@ -244,7 +244,10 @@ def gdn_chunk_prefill(
         override=override,
     )
 
-    if checkpoint is not None and kernel.name != "ascend_gdn_chunk_prefill":
+    if checkpoint is not None and kernel.name not in (
+        "ascend_gdn_chunk_prefill",
+        "ascend_gdn_block_prefill",
+    ):
         raise NotImplementedError(f"{kernel.name} cannot write inline GDN checkpoints")
 
     shape_params = {

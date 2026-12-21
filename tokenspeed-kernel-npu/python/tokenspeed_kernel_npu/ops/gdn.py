@@ -125,6 +125,42 @@ def gdn_prefill(
     Optional checkpoint contains cumulative body lengths, one destination
     per sequence (negative skips), and the strided FP32 state pool.
     """
+    return run_gdn_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+        qk_l2norm=qk_l2norm,
+        output_final_state=output_final_state,
+        checkpoint=checkpoint,
+        allow_blocks=False,
+    )
+
+
+def run_gdn_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    allow_blocks: bool,
+    scale: float | None,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    qk_l2norm: bool,
+    output_final_state: bool,
+    checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply the gdn_prefill contract, optionally using a block solve on long appends.
+
+    allow_blocks permits reassociation of the FP32 updates on supported shapes.
+    Other layouts use the sequential scan with the same checkpoint contract.
+    """
     _, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[-2:]
     sequences = cu_seqlens.numel() - 1
@@ -136,14 +172,9 @@ def gdn_prefill(
         raise ValueError("Invalid K-last initial state shape")
     if g.shape != (1, tokens, value_heads) or beta.shape != g.shape:
         raise ValueError("Invalid GDN gate shapes")
-    out = torch.empty_like(v, memory_format=torch.contiguous_format)
     if not tokens:
+        out = torch.empty_like(v, memory_format=torch.contiguous_format)
         return out, initial_state.clone() if output_final_state else None
-    final = (
-        torch.empty_like(initial_state, memory_format=torch.contiguous_format)
-        if output_final_state
-        else None
-    )
     # Reuse Q/K and gates across 64 independent value rows for the
     # Qwen3.5 4B and 27B TP2 geometries. The key reduction is unchanged.
     wide_tile = heads == 8 and value_heads in (16, 24) and key_dim == value_dim == 128
@@ -163,6 +194,40 @@ def gdn_prefill(
             or not pool[0].is_contiguous()
         ):
             raise ValueError("Invalid GDN checkpoint bounds, destinations or pool")
+    # Two 64-row tiles per value head spill into a second wave on a
+    # 40-vector-core device. For these appends the block solve amortizes
+    # its launches. Cap the extra workspace at the measured 2048-token case.
+    if (
+        allow_blocks
+        and wide_tile
+        and value_heads == 24
+        and sequences == 1
+        and 512 <= tokens <= 2048
+        and qk_l2norm
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and initial_state.dtype == torch.float32
+        and not torch.npu.matmul.allow_hf32
+    ):
+        from tokenspeed_kernel_npu.ops._gdn_block import block_prefill
+
+        return block_prefill(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g,
+            beta,
+            scale=key_dim**-0.5 if scale is None else scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens.contiguous(),
+            output_final_state=output_final_state,
+            checkpoint=checkpoint,
+        )
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    final = (
+        torch.empty_like(initial_state, memory_format=torch.contiguous_format)
+        if output_final_state
+        else None
+    )
     _prefill_scan[(triton.cdiv(value_dim, bv), value_heads, sequences)](
         q.contiguous(),
         k.contiguous(),

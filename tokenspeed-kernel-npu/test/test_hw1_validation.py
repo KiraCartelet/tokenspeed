@@ -276,6 +276,59 @@ class HomeworkValidation(unittest.TestCase):
             reference_pool[page, 1] = state[0]
         torch.testing.assert_close(pool, reference_pool, atol=0, rtol=0)
 
+    def test_gdn_block_prefill_repeated_keys_and_unaligned_checkpoint(self):
+        from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+        from tokenspeed_kernel_npu.ops._gdn_block import block_prefill
+
+        # Nearly parallel keys make a power series for the triangular
+        # inverse unstable. Include a split inside the first full block.
+        tokens = 674
+        heads = 24
+        q = torch.randn(1, tokens, 8, 128, dtype=torch.bfloat16, device="npu")
+        v = torch.randn(1, tokens, heads, 128, dtype=torch.bfloat16, device="npu")
+        initial = torch.randn(1, heads, 128, 128, device="npu") * 0.01
+        bounds = torch.tensor([0, tokens], dtype=torch.int32, device="npu")
+        body = torch.tensor([0, 513], dtype=torch.int32, device="npu")
+        page = torch.tensor([2], dtype=torch.int32, device="npu")
+        gates = torch.full((1, tokens, heads), -1e-5, device="npu")
+        for repeated in (True, False):
+            k = torch.randn_like(q)
+            if repeated:
+                k = k[:, :1].expand_as(k).contiguous()
+            g = gates if repeated else -torch.rand_like(gates)
+            beta = torch.full_like(g, 0.97) if repeated else torch.rand_like(g)
+            pool = torch.full((3, 2, heads, 128, 128), -1.0, device="npu")
+            args = dict(
+                scale=128**-0.5,
+                initial_state=initial,
+                cu_seqlens=bounds,
+                output_final_state=True,
+                checkpoint=(body, page, pool[:, 1]),
+            )
+            expected, state = gdn_prefill(q, k, v, g, beta, qk_l2norm=True, **args)
+            saved = pool.clone()
+            pool.fill_(-1.0)
+            out, final = block_prefill(q, k, v, g, beta, **args)
+            torch.testing.assert_close(out, expected, atol=0.002, rtol=0.01)
+            torch.testing.assert_close(final, state, atol=0.0001, rtol=0.001)
+            torch.testing.assert_close(pool, saved, atol=0.0001, rtol=0.001)
+
+            pool.fill_(-1.0)
+            selected = gdn_chunk_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                qk_l2norm=True,
+                output_h=False,
+                override="ascend_gdn_block_prefill",
+                **args,
+            )
+            torch.testing.assert_close(selected.out, out, atol=0, rtol=0)
+            torch.testing.assert_close(selected.final_state, final, atol=0, rtol=0)
+            torch.testing.assert_close(pool, saved, atol=0.0001, rtol=0.001)
+
     def test_gdn_verify_every_prefix_matches_single_steps(self):
         from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
 

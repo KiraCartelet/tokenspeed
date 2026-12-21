@@ -27,7 +27,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 if current_platform().is_npu:
-    from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill
+    from tokenspeed_kernel_npu.ops.gdn import gdn_decode, gdn_prefill, run_gdn_prefill
 
     @register_kernel(
         "attention",
@@ -36,7 +36,7 @@ if current_platform().is_npu:
         solution="ascend",
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
-        priority=Priority.PORTABLE,
+        priority=Priority.PORTABLE + 1,
         traits={
             "head_dim": frozenset({128}),
             "value_head_dim": frozenset({128}),
@@ -81,6 +81,57 @@ if current_platform().is_npu:
             qk_l2norm=qk_l2norm,
             output_final_state=output_final_state,
             checkpoint=checkpoint,
+        )
+        return GdnChunkPrefillResult(out=out, final_state=final)
+
+    @register_kernel(
+        "attention",
+        "gdn_chunk_prefill",
+        name="ascend_gdn_block_prefill",
+        solution="ascend_block",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.PORTABLE,
+        traits={
+            "head_dim": frozenset({128}),
+            "value_head_dim": frozenset({128}),
+            "output_h": frozenset({False}),
+            "qk_l2norm": frozenset({False, True}),
+        },
+    )
+    def ascend_gdn_block_prefill(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        scale: float | None,
+        initial_state: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        qk_l2norm: bool,
+        output_final_state: bool,
+        output_h: bool,
+        checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> GdnChunkPrefillResult:
+        """Follow gdn_chunk_prefill with an opt-in FP32 block solve on long appends."""
+        if output_h:
+            raise NotImplementedError(
+                "Ascend prefill does not return internal checkpoints"
+            )
+        out, final = run_gdn_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            qk_l2norm=qk_l2norm,
+            output_final_state=output_final_state,
+            checkpoint=checkpoint,
+            allow_blocks=True,
         )
         return GdnChunkPrefillResult(out=out, final_state=final)
 

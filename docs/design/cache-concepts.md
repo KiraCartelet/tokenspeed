@@ -279,6 +279,14 @@ continues from that tile. A negative destination suppresses the store.
 No cache block is allocated by the scan. The scheduler's publication rules
 and the continuation writer are unchanged.
 
+The optional Ascend block solve uses the same checkpoint destination.
+It prepends identity updates within its private 64-token blocks so the
+requested split becomes a block boundary. Front padding has zero beta
+and zero log decay. The carry at that boundary is the complete FP32
+checkpoint. Remaining blocks advance the live continuation, including the
+tail. Inputs and scheduler positions never move. This changes reduction
+order, so it requires explicit kernel selection.
+
 Other checkpoint batches use separate body and tail scans.
 Every request in a checkpoint
 batch participates in the body: rows crossing a checkpoint stop at that
