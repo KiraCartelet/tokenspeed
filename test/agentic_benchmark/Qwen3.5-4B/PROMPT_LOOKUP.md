@@ -1,9 +1,12 @@
 # Prompt lookup for hybrid models on SWE-Smith
 
-With eight concurrent sessions, request-local prompt lookup raised output
-throughput by **46.6% on Qwen3.5-4B** and **22.8% on Qwen3.5-27B**. Greedy
-output can differ from ordinary decode. See [Output checks](#output-checks)
-before enabling it.
+With eight concurrent sessions, **prompt lookup and the hybrid verification
+changes together** raised output throughput by **46.6% on Qwen3.5-4B** and
+**22.8% on Qwen3.5-27B**. The [controlled replays](#attribution) show how
+the two components interact. History proposals reduce the number of
+verification steps. The convolution layout and tile size affect the cost
+of each step. Greedy outputs can change. See [Output checks](#output-checks)
+before enabling lookup.
 
 ## What the workload suggested
 
@@ -80,6 +83,100 @@ Repeat runs of the final code on other chip pairs gave 481.89 and
 149.37 output tokens/s on 4B and 27B respectively. These are individual
 closed-loop replays on a shared host. Earlier generated replies become
 later prompt text, so the branches need not have identical input tokens.
+
+## Attribution
+
+### Full SWE-Smith replays
+
+We repeated the comparison at `2afe1ddd` with the settings above. Each
+row compares runs on one pair of Ascend chips. Each run completed 189
+requests and generated 24,192 tokens. A step below counts one request
+advancing through decode or verification. A batched forward can advance
+several requests. The first token comes from prefill, leaving 24,003
+tokens to generate in decode.
+
+| Model and pair | Change | Output tok/s | Gain | Request steps | Approx. cache hit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4B A | Greedy → lookup | 333.51 → 490.83 | +47.2% | 24,003 → 8,309 | 86.93% → 86.89% |
+| 4B B | Greedy → lookup | 330.69 → 489.49 | +48.0% | 24,003 → 8,380 | 86.14% → 87.17% |
+| 27B C | Greedy → lookup | 114.32 → 147.58 | +29.1% | 24,003 → 9,229 | 87.06% → 87.07% |
+| 4B B | Repeat → lookup | 273.89 → 489.49 | +78.7% | 23,720 → 8,380 | 87.09% → 87.17% |
+| 27B D | Repeat → lookup | 92.56 → 148.13 | +60.0% | 23,839 → 9,274 | 87.09% → 87.05% |
+
+**Greedy** uses ordinary single-token decode on the same revision. The
+first three rows measure the net effect of enabling the feature. Pair A
+processed 179,894 uncached input tokens with greedy and 179,817 with
+lookup. On C the counts were 180,163 and 179,606. The larger change in
+prefix reuse on B makes A the cleaner 4B comparison.
+
+**Repeat** runs the history search and four-position verifier with the
+same KV, GDN and convolution kernels as lookup. It always proposes three
+copies of the current token, the usual fallback for a missing suffix.
+Greedy verification accepts any correct copies. In the diagnostic build,
+`_copy_continuation` uses `best < 7 * CAP` in place of `best == 0` in
+the final selection. Every score is at most `6 * CAP + CAP - 1`.
+The last two rows measure the value of the selected candidates at fixed
+verification width. On pair B, greedy finished in 73.16 s. Repeat took
+88.33 s because it paid for four positions while advancing just 1.01
+tokens per step. Lookup advanced 2.86 and finished in 49.42 s. The
+percentages have different denominators.
+
+### Convolution control
+
+We also restored only the old `speculative_num_draft_tokens <= 1`
+condition in `QwenGDNRecipe` when choosing `channels_last`. This gives
+four-position verification strided convolution cache and scratch and
+selects the 256-channel tile in place of the 1,024-channel tile. This
+comparison includes the dependent tile selection. The recurrent kernel,
+search and scratch capacity stay fixed.
+
+| Model and pair | Proposals | Strided tok/s | Contiguous tok/s | Tokens per step, strided → contiguous |
+| --- | --- | ---: | ---: | ---: |
+| 4B B | Repeat | 131.44 | 273.89 | 1.01 → 1.01 |
+| 4B B | Lookup | 268.31 | 489.49 | 2.94 → 2.86 |
+| 27B C | Lookup | 95.84 | 147.58 | 2.61 → 2.60 |
+
+On 4B, using history more than doubled throughput even with strided
+convolution. Both strided lookup and contiguous repeat fell below greedy
+on pair B (330.69 tok/s). On 27B, changing the layout barely moved
+tokens per step while lifting throughput from below greedy (114.32 tok/s)
+to 147.58 tok/s. These effects interact, so there is no unique percentage
+of the net gain attributable to each change.
+Each configuration represents one closed-loop replay on a shared host.
+Earlier replies can change later prompts and scheduling.
+
+### Fixed prompts and outputs on 4B
+
+To hold prompts and cache hits fixed, we took turns 1, 3, 8 and 10 from
+each of the 16 baseline sessions, split into two groups of eight by
+first arrival. We warmed the device prefix cache with Host L2 disabled.
+Every measured request reused exactly `floor((input_length - 1) / 128) * 128`
+tokens. Within each layout both choices shared the same captured decode graphs.
+A device scalar switched the final candidate selection between repeat
+and lookup. Each batch ran twice per choice, alternating ABBA and BAAB
+across batches. We divided all output tokens by total synchronous
+generation time per choice.
+
+| Verification layout | Repeat tok/s | Lookup tok/s | Batches faster with lookup |
+| --- | ---: | ---: | ---: |
+| Strided | 158.94 | 367.37 | 8/8 |
+| Contiguous | 383.86 | 803.23 | 8/8 |
+
+Ordinary greedy decode with the same schedule and no treatment change
+gave 497.25 and 497.19 tok/s. These warm-cache rates apply only to this
+diagnostic. Across layouts all 256 paired outputs and verification counts
+matched. For 58 of 64 distinct prompts, repeat and lookup produced the
+same 128 tokens. Lookup matched ordinary greedy output on 43 of 64.
+
+We then held **both the input and the output token IDs** fixed. An
+independent replay proposed from the accepted prefix only, scored the
+three proposals against the recorded continuation and advanced by the
+matching prefix plus one. Its step counts matched every measured
+verification request under both layouts. Replaying each of the 64
+ordinary greedy outputs once required 7,989 steps with repeat and 2,978
+with lookup (−62.7%). The reduction was 50.2% on the 16 first turns and
+67.0% on the 48 follow-ups. This isolates the reduction in work on
+identical text. It does not measure wall time or establish output parity.
 
 ## Why the GDN layout matters
 
