@@ -1,0 +1,14 @@
+--- a/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/triton.py
++++ b/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/triton.py
+@@ -517,6 +517,11 @@
+     # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
+     # large ones wide enough to occupy the device.
+     tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
++    # Ascend caps coreDim at 65535. The kernel strides by num_programs(1).
++    if backing.device.type == "npu":
++        if num_ranges > 65535:
++            raise ValueError("Too many page fields for a single Ascend grid")
++        tiles_per_range = min(tiles_per_range, 65535 // num_ranges)
+     grid = (
+         num_ranges,
+         min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
