@@ -3131,6 +3131,64 @@ TEST(CacheCoordinatorStoreCandidates, SlideCreditExcludesUncachedOnlyWhenCollect
     on.Free(tables2);
 }
 
+TEST(CacheCoordinatorHostReplacement, GrowingHistoryReusesColdSnapshotBeforeBreakingANewPrefix) {
+    BlockPool device_pool(4, {2, 1});
+    BlockPool host_pool(3, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coordinator = MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    const auto publish = [&](const std::string& hash, std::uint32_t group) {
+        auto block = coordinator.AcquireHostBlock(group, /*bucket=*/0);
+        ASSERT_TRUE(block);
+        coordinator.CacheHostBlock(block, Key(hash, group));
+    };
+    const std::vector<std::string> old{"old"};
+    const std::vector<std::string> fresh{"fresh"};
+    publish("old", 0);
+    publish("old", 1);
+    ASSERT_EQ(MatchPrefixForTest(coordinator, old).host.num_common_tokens, 2);
+    // The two histories share a parent. Its newer child protects it, even
+    // though only the older conversation has previously had a Host hit.
+    publish("fresh", 0);
+    publish("fresh", 1);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    publish("extension", 0);
+    EXPECT_FALSE(coordinator.ContainsHostCachedBlock(Key("old", 1)));
+    EXPECT_TRUE(coordinator.ContainsHostCachedBlock(Key("old", 0)));
+    EXPECT_EQ(coordinator.ProbePrefix(fresh).host.num_common_tokens, 2);
+    EXPECT_EQ(host_pool.NumFreeSlots(0), 1);
+}
+
+TEST(CacheCoordinatorHostReplacement, HybridUsesChildrenWhenPinsPreventWholeParentReuse) {
+    BlockPool device_pool(4, {2, 1});
+    BlockPool host_pool(2, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coordinator = MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    auto pinned = coordinator.AcquireHostBlock(0, /*bucket=*/0);
+    coordinator.CacheHostBlock(pinned, Key("pinned", 0));
+    auto sibling = coordinator.AcquireHostBlock(0, /*bucket=*/0);
+    coordinator.CacheHostBlock(sibling, Key("sibling", 0));
+    sibling.reset();
+    auto snapshot = coordinator.AcquireHostBlock(1, /*bucket=*/0);
+    coordinator.CacheHostBlock(snapshot, Key("snapshot", 1));
+    snapshot.reset();
+
+    // Spending the only whole parent on history would strand the state write.
+    const std::array<std::uint32_t, 2> groups{0, 1};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    auto batch = coordinator.AcquireHostBlocks(groups, buckets);
+    EXPECT_EQ(batch.stats.allocated, 2u);
+    EXPECT_TRUE(coordinator.ContainsHostCachedBlock(Key("pinned", 0)));
+    EXPECT_FALSE(coordinator.ContainsHostCachedBlock(Key("sibling", 0)));
+}
+
 TEST(CacheCoordinatorHostReplacement, ReusesOneColdChildBeforeRebindingAParent) {
     BlockPool device_pool(2, {2, 1});
     BlockPool host_pool(1, {2, 1});
@@ -3432,6 +3490,93 @@ std::vector<CacheGroupSpec> HostExtSpecs() {
                            .sliding_window = 4,
                            .cache_blocks_per_lcm_block = 1,
                            .block_granularity = 2}};
+}
+
+TEST(CacheCoordinatorHostExtension, ReusesResidentRowsPastTheLastCompleteState) {
+    BlockPool pool(8, {1, 1, 1});
+    BlockPool host(5, {1, 1, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coord = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, &host,
+                                 /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    const std::vector<std::string> hashes{"a", "b", "c", "d"};
+    SeedDeviceFloor(pool, coord, hashes, 1);
+    const auto b = CacheForGroup(coord, pool, "b", 0);
+    const auto d = CacheForGroup(coord, pool, "d", 0);
+    const auto state = CacheForGroup(coord, pool, "d", 1);
+    // Both newer entries must give way to the missing KV and second state.
+    CacheForGroup(coord, pool, "other", 0);
+    CacheForGroup(coord, pool, "other", 1);
+    HostPut(coord, host, "b", 0);
+    const auto c = HostPut(coord, host, "c", 0);
+    HostPut(coord, host, "d", 0);
+    HostPut(coord, host, "d", 1);
+    HostPut(coord, host, "d", 2);
+
+    auto probe = coord.ProbePrefix(hashes);
+    ASSERT_EQ(probe.device.num_common_tokens, 2);
+    ASSERT_EQ(probe.host.num_common_tokens, 8);
+    std::vector<BlockTable> tables(coord.NumGroups());
+    const std::array<std::int32_t, 3> too_many{100, 0, 0};
+    EXPECT_FALSE(coord.Admit(std::move(probe), FreshDemands(tables, too_many), RequestProgress{}, std::nullopt));
+    EXPECT_EQ(coord.NumPinnedHostCachedBlocks(), 0);
+    EXPECT_TRUE(coord.GroupPrefixIndex(0).Find(pool, Key("other", 0)));
+
+    const std::array<std::int32_t, 3> no_growth{0, 0, 0};
+    auto result = coord.Admit(std::move(probe), FreshDemands(tables, no_growth), RequestProgress{}, std::nullopt);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->device_prefix_tokens, 2);
+    EXPECT_EQ(result->host_prefix_tokens, 8);
+    ASSERT_EQ(result->load_pairs.size(), 2u);
+    EXPECT_EQ(result->load_pairs[0].group_id, 0u);
+    EXPECT_EQ(result->load_pairs[0].source->Location().lcm_block_id, c);
+    EXPECT_EQ(result->load_pairs[1].group_id, 2u);
+    EXPECT_EQ(coord.NumPinnedHostCachedBlocks(), 2);
+    ASSERT_EQ(tables[0].NumBlocks(), 4);
+    EXPECT_EQ(tables[0].Blocks()[1]->Location().lcm_block_id, b);
+    EXPECT_EQ(tables[0].Blocks()[2], result->load_pairs[0].destination);
+    EXPECT_EQ(tables[0].Blocks()[3]->Location().lcm_block_id, d);
+    ASSERT_EQ(tables[1].NumBlocks(), 4);
+    EXPECT_FALSE(tables[1].Blocks()[1]);
+    EXPECT_FALSE(tables[1].Blocks()[2]);
+    EXPECT_EQ(tables[1].Blocks()[3]->Location().lcm_block_id, state);
+    EXPECT_EQ(tables[2].Blocks()[3], result->load_pairs[1].destination);
+    EXPECT_TRUE(std::ranges::all_of(result->new_page_ids, [](const auto& ids) { return ids.empty(); }));
+}
+
+TEST(CacheCoordinatorHostExtension, RepackagesScatteredHistoryWhenStateNeedsAParent) {
+    BlockPool pool(2, {2, 1});
+    BlockPool host(2, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.kind = AttnKind::kMambaState, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto coord = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, &host,
+                                 /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/true);
+    const auto a = CacheForGroup(coord, pool, "a", 0);
+    CacheForGroup(coord, pool, "unrelated", 0);
+    const auto b = CacheForGroup(coord, pool, "b", 0);
+    ASSERT_NE(a, b);
+    HostPut(coord, host, "a", 0);
+    HostPut(coord, host, "b", 0);
+    HostPut(coord, host, "b", 1);
+    const std::vector<std::string> hashes{"a", "b"};
+    std::vector<BlockTable> tables(coord.NumGroups());
+    const std::array<std::int32_t, 2> no_growth{0, 0};
+    auto result =
+        coord.Admit(coord.ProbePrefix(hashes), FreshDemands(tables, no_growth), RequestProgress{}, std::nullopt);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->host_prefix_tokens, 4);
+    ASSERT_EQ(tables[0].NumBlocks(), 2);
+    ASSERT_EQ(tables[1].NumBlocks(), 2);
+    EXPECT_EQ(tables[0].Blocks()[0]->Location().lcm_block_id, tables[0].Blocks()[1]->Location().lcm_block_id);
+    EXPECT_FALSE(tables[1].Blocks()[0]);
+    EXPECT_TRUE(tables[1].Blocks()[1]);
+    ASSERT_FALSE(result->load_pairs.empty());
+    EXPECT_EQ(result->load_pairs.back().group_id, 1u);
 }
 
 TEST(CacheCoordinatorHostExtension, PreservesAllNullWindowExtensionSlots) {

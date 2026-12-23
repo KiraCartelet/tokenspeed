@@ -59,6 +59,7 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        linear_attn.stage_bf16_prefixes = self._stage_bf16_prefixes
 
     # ---- layer vocabulary ----
 
@@ -177,6 +178,13 @@ class QwenGDNRecipe(CacheRecipe):
             return self._draft_fields(layer_id, occurrence)
         if self.layer_types[layer_id] == LINEAR_ATTENTION:
             conv_shape, conv_dtype, ssm_shape, ssm_dtype = self._state_shapes
+            # Ascend reads a vector of channels at a time. Verify scratch
+            # preserves this within-row layout for every candidate.
+            channels_last = (
+                self.family == "qwen_gdn"
+                and str(self.attn_config.device).partition(":")[0] == "npu"
+                and not self.num_draft_layers
+            )
             if self._pair_state_runs:
                 pair, position = divmod(occurrence, 3)
                 ssm_plane = f"unit.{2 * pair + position // 2}.{'ab'[position % 2]}"
@@ -197,6 +205,7 @@ class QwenGDNRecipe(CacheRecipe):
                     conv_shape,
                     conv_dtype,
                     exact_page_stride=False,
+                    storage_order=(1, 0) if channels_last else None,
                 ),
             )
         kv_dtype = scatter_stored_dtype_name(self.attn_config.kv_cache_dtype)
@@ -254,6 +263,20 @@ class QwenGDNRecipe(CacheRecipe):
         )
 
     @cached_property
+    def _stage_bf16_prefixes(self) -> bool:
+        # Ascend's GDN chain rounds every update to BF16 before the next
+        # step. Its prefixes need neither an FP32 copy nor a seed row.
+        return (
+            self.family == "qwen_gdn"
+            and not self.num_draft_layers
+            and self.attn_config.speculative_num_draft_tokens > 1
+            and str(self.attn_config.device).partition(":")[0] == "npu"
+            and self.attn_config.dtype == torch.bfloat16
+            and self.attn_config.component(LinearAttnConfig) is not None
+            and self._state_shapes[3] == cache_dtype_name(torch.float32)
+        )
+
+    @cached_property
     def replay_ssm(self) -> bool:
         """Whether the GDN backend replays the SSM state instead of staging it."""
         if (
@@ -278,11 +301,24 @@ class QwenGDNRecipe(CacheRecipe):
     @override
     def workspace_bytes(self) -> int:
         """Return bytes needed to stage the GDN verify window."""
-        if not self.num_draft_layers:
+        # A model-free drafter still needs target state for every prefix.
+        if (
+            not self.num_draft_layers
+            and self.attn_config.speculative_num_draft_tokens <= 1
+        ):
             return 0
-        verify_rows = self.attn_config.max_bs * (
-            int(self.server_args.speculative_num_draft_tokens) + 1
-        )
+        width = int(self.server_args.speculative_num_draft_tokens)
+        verify_rows = self.attn_config.max_bs * (width + 1)
+        if self._stage_bf16_prefixes:
+            conv, conv_dtype, ssm, _ = self._state_shapes
+            layers = len(self.attn_config.component(LinearAttnConfig).layer_ids)
+            return layers * (
+                verify_rows * math.prod(conv) * cache_dtype_bytes(conv_dtype)
+                + self.attn_config.max_bs
+                * width
+                * math.prod(ssm)
+                * torch.bfloat16.itemsize
+            )
         # Replay reconstructs the ssm state, so only the conv checkpoint is
         # staged; the backend reads the same decision off the linear component.
         staged = verify_rows * sum(

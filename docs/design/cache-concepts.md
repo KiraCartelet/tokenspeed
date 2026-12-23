@@ -265,11 +265,29 @@ fresh staging buffer per call, so preparing the next forward cannot overwrite
 an upload still in flight. Checkpoint writers widen page IDs to int64 before
 multiplying by pool strides; an int32 page ID can address an element offset
 beyond the int32 range. Decode has no such batch
-and does not compute checkpoint indices. Recurrent execution partitions the
-batch into a body scan and a tail scan when an internal checkpoint is needed.
-Otherwise the ordinary prefill scan runs once. `_run_prefill_recurrent` owns
-both cases and always returns outputs and final states; its caller writes the
-final states to the continuation blocks. Target verification remains separate.
+and does not compute checkpoint indices.
+
+`_run_prefill_recurrent` returns outputs and final states. Its caller writes
+the final states to the continuation blocks. Target verification stays separate.
+Without an internal checkpoint the ordinary prefill scan runs once.
+
+For compact Ascend GDN batches with dense FP32 state rows, one scan consumes
+tokens in their original order. Differences between adjacent cumulative body
+lengths give each request's split within its own input. At an internal split
+the scan writes the FP32 tile directly to the assigned checkpoint block and
+continues from that tile. A negative destination suppresses the store.
+No cache block is allocated by the scan. The scheduler's publication rules
+and the continuation writer are unchanged.
+
+The optional Ascend block solve uses the same checkpoint destination.
+It prepends identity updates within its private 64-token blocks so the
+requested split becomes a block boundary. Front padding has zero beta
+and zero log decay. The carry at that boundary is the complete FP32
+checkpoint. Remaining blocks advance the live continuation, including the
+tail. Inputs and scheduler positions never move. This changes reduction
+order, so it requires explicit kernel selection.
+
+Other checkpoint batches use separate body and tail scans.
 Every request in a checkpoint
 batch participates in the body: rows crossing a checkpoint stop at that
 boundary, while other rows run to completion. In the ordinary compact path,
@@ -693,6 +711,18 @@ Its responsibilities:
   mid-page never leaves a half-fetched prefix page — and the request waits in
   `fsm::Prefetching` for the fill (see `scheduler.md` §1) before it is admitted
   as an ordinary Host hit.
+  The Device boundary describes where execution can resume. Within a
+  longer Host extension, individual rows can still be resident on Device.
+  For example, a missing recurrent checkpoint can shorten the Device match
+  while all its KV pages remain. Admission checks the exact group keys for
+  the required Host rows, protects matching Device locations in the shadow
+  plan and charges only missing rows to the transfer buckets. This also
+  covers surviving pages after a gap. It never fills a matcher hole or
+  changes a resume boundary. If the protected rows prevent repacking
+  scattered children into fewer parents, the planner retries with fresh
+  destinations. Only a successful plan touches either index. It refreshes
+  the Host hits as usual, claims the resident Device rows and issues
+  transfers for the remaining rows.
   `ProbeDecodeDevicePrefix` is the PD-decode variant: local history
   pages are reused while final-state groups are restored from the remote
   endpoint snapshot.
@@ -745,6 +775,18 @@ Its responsibilities:
   model regenerates from re-fed tokens, not a function of the prefix alone.
   Retention (`ExpiredBlocksAt`/`ReclaimExpired`) still slides their
   request-private pages out.
+* **Host replacement with Mamba state groups.** A reusable boundary needs both
+  a checkpoint and the history leading up to it. Their relative space needs
+  change as conversations grow. After filling free slots, the coordinator
+  ranks unpinned Host parents across groups by the most recent access of
+  any child. A past hit refreshes that epoch without granting permanent
+  priority over new conversations. Rebinding the oldest parents lets KV
+  grow into space held by older checkpoints and vice versa.
+  If whole parents cannot cover the batch's per-bucket demand, reuse
+  evictable children in the requested buckets first. Recheck each parent
+  before reclaiming it, since a child may now be in use.
+  Pools without Mamba state groups keep the existing child-first policy
+  and prefer previously acquired blocks. Device eviction is unchanged.
 * **Two tiers (Device/Host).** Device prefix publication can optionally
   stream to the Host tier (`stream_device_cache_to_host_`); a
   `pending_stores_` queue drives D2H transfers, alongside Host-side
@@ -1108,7 +1150,28 @@ row, alternate periods belong to two state groups. Within each group the
 three SSM rows occupy the first three planes and the strided conv windows
 share the last plane at disjoint offsets. The KV group and its page stride
 stay unchanged. Incomplete pairs and incompatible shapes retain grouping
-by position within each period. Nemotron-H's Mamba2 runs are four or five layers
+by position within each period.
+
+On Ascend, Qwen3.5 GDN stores convolution windows with adjacent channels
+contiguous. A state field's optional `storage_order` lists its payload axes
+from slowest to fastest. For logical `[channels, history]`, order `(1, 0)`
+puts each time step in one contiguous vector. The page stride, offsets,
+transfer sizes and logical shape stay fixed. Host L2 copies these bytes
+unchanged. The prefill kernels restore the requested windows and write
+aligned checkpoints directly into their pages. Verification preserves the
+physical channel order in its dense convolution scratch, including one
+initial window per request.
+
+For model-free Ascend GDN verification with BF16 activations and an FP32
+pool, each layer reads the committed recurrent page directly. The page
+remains immutable through sampling. The recurrence already rounds to BF16
+between positions, so its temporary buffer holds just the `T` rounded
+prefixes per request. A single batched commit widens the accepted prefix
+into the scheduler-selected FP32 page. Convolution and recurrence use the
+same accepted length, with one fewer seed row per request in recurrent
+scratch. No speculative state enters the prefix cache or Host L2.
+
+Nemotron-H's Mamba2 runs are four or five layers
 long, so its recipe deals state layers round-robin instead and splits the
 attention layers into two KV groups whose K and V pages pack to the size of
 one SSM state; `recipes/mamba2.py` documents the layout. State pages carry no

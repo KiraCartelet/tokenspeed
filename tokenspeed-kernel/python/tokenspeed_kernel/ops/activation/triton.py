@@ -169,11 +169,17 @@ def _sigmoid_mul_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-
-    row = offsets // hidden_dim
-    col = offsets % hidden_dim
-    head = col // head_dim
-    d = col % head_dim
+    # A whole head is contiguous even when Q and gate are interleaved.
+    # Compute the strided base once instead of gathering every channel.
+    if BLOCK_SIZE == 256 and head_dim == BLOCK_SIZE:
+        row = pid // (hidden_dim // head_dim)
+        head = pid % (hidden_dim // head_dim)
+        d = tl.arange(0, BLOCK_SIZE)
+    else:
+        row = offsets // hidden_dim
+        col = offsets % hidden_dim
+        head = col // head_dim
+        d = col % head_dim
     gate_addrs = gate_ptr + row * gate_row_stride + head * gate_head_stride + d
 
     if ENABLE_PDL:
@@ -275,7 +281,8 @@ def sigmoid_mul(
     if n == 0:
         return x
 
-    BLOCK_SIZE = 1024
+    whole_head = x.device.type == "npu" and head_dim == 256 and head_bias is None
+    BLOCK_SIZE = head_dim if whole_head else 1024
     grid = ((n + BLOCK_SIZE - 1) // BLOCK_SIZE,)
     enable_pdl = pdl_enabled()
     pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}

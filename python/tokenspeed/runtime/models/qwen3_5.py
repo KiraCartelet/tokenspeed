@@ -260,7 +260,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             tp_group=self.attn_tp_group,
             prefix=add_prefix("conv1d", prefix),
         )
-        self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
+        weight = self.conv1d.weight
+        if weight.device.type == "npu":
+            # Load directly into tap-major storage. Keep the loader's
+            # [channels, 1, taps] shape and its per-TP-rank channel slices.
+            weight.data = weight.data.t().contiguous().t()
+        weight.data = weight.data.unsqueeze(1)
 
         qkvz_unquant = _gdn_group_unquantized(
             prefix, ("in_proj_qkv", "in_proj_z"), quant_config

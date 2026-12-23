@@ -62,6 +62,7 @@ from tokenspeed_kernel.ops.attention.kda.triton import (
     verify_state_blocks,
 )
 from tokenspeed_kernel.ops.kvcache.triton import (
+    commit_gdn_prefixes,
     compact_window_rows,
     copy_state_rows,
     state_verify_commit_rows,
@@ -214,6 +215,43 @@ def _reject_skip_term(D: torch.Tensor | None) -> None:
     """GDN and KDA recurrences have no ``D * x`` skip term; refuse one."""
     if D is not None:
         raise ValueError("the GDN/KDA recurrence has no D skip term")
+
+
+def _scan_gdn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    checkpoint: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scan in token order, optionally writing an aligned state before the tail."""
+    head_k_dim = query.shape[3]
+    beta = b.sigmoid()
+    g = fused_gdn_gating(A_log, a, dt_bias)
+    g = g.unsqueeze(0)
+    beta = beta.unsqueeze(0)
+
+    gdn_result = gdn_chunk_prefill(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale=head_k_dim**-0.5,
+        initial_state=recurrent_state,
+        cu_seqlens=query_start_loc,
+        qk_l2norm=True,
+        output_final_state=True,
+        output_h=False,
+        checkpoint=checkpoint,
+    )
+    return gdn_result.out, gdn_result.final_state
 
 
 def _prepare_gdn_decode_state_path(
@@ -447,6 +485,7 @@ class MambaAttnBackend(AttentionBackend):
     cache_consumer_families = frozenset({"state"})
     _verify_reads_committed_recurrent_state: bool = False
     _verify_packed_qkv_views: bool = False
+    _inline_gdn_checkpoint = False
     _decode_packed_qkv_views: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
@@ -461,6 +500,12 @@ class MambaAttnBackend(AttentionBackend):
         self._state_layer_geometry: _StateLayerGeometry = ()
         linear_attn = config.component(LinearAttnConfig)
         self.replay_ssm = linear_attn is not None and bool(linear_attn.replay_ssm)
+        self._stage_bf16_prefixes = (
+            linear_attn is not None and linear_attn.stage_bf16_prefixes
+        )
+        self._verify_reads_committed_recurrent_state = (
+            self._verify_reads_committed_recurrent_state or self._stage_bf16_prefixes
+        )
         self._gdn_replay: _GDNReplayWorkspace | None = None
         # ReplaySSM tree verify: node states shared by all layers; payload addresses for the commit.
         self.draft_tree = linear_attn is not None and bool(linear_attn.draft_tree)
@@ -711,6 +756,9 @@ class MambaAttnBackend(AttentionBackend):
         """Lazily allocate graph-stable verify scratch and replay inputs."""
         max_bs = max(len(self.query_start_loc_list), bs)
         rows_needed = max_bs * (draft_token_num + 1)
+        ssm_rows = (
+            max_bs * draft_token_num if self._stage_bf16_prefixes else rows_needed
+        )
         scratch = self._verify_scratch
         if scratch is not None and next(iter(scratch.values()))[0].shape[0] >= (
             rows_needed
@@ -721,18 +769,25 @@ class MambaAttnBackend(AttentionBackend):
         layer_ids = tuple(self._state_layer_ids())
         for layer_id in layer_ids:
             conv, ssm = self._state_components(layer_id)
+            # Seed and commit copy physical rows verbatim. Preserve the
+            # channel order but drop the arena padding between rows.
+            conv_shape = conv.shape[1:]
+            channels_last = conv.stride(1) == 1
+            conv_buffer = torch.zeros(
+                (rows_needed, *(conv_shape[::-1] if channels_last else conv_shape)),
+                dtype=conv.dtype,
+                device=conv.device,
+            )
             scratch[layer_id] = (
-                torch.zeros(
-                    (rows_needed, *conv.shape[1:]),
-                    dtype=conv.dtype,
-                    device=conv.device,
-                ),
+                conv_buffer.transpose(1, 2) if channels_last else conv_buffer,
                 (
                     None
                     if self.replay_ssm
                     else torch.zeros(
-                        (rows_needed, *ssm.shape[1:]),
-                        dtype=ssm.dtype,
+                        (ssm_rows, *ssm.shape[1:]),
+                        dtype=(
+                            torch.bfloat16 if self._stage_bf16_prefixes else ssm.dtype
+                        ),
                         device=ssm.device,
                     )
                 ),
@@ -836,6 +891,9 @@ class MambaAttnBackend(AttentionBackend):
                 raise RuntimeError("verify state rows must be uniform per kind")
             conv_src.append(conv.data_ptr())
             conv_dst.append(conv_scratch.data_ptr())
+            if conv.stride(1) == 1:
+                conv = conv.transpose(1, 2)
+                conv_scratch = conv_scratch.transpose(1, 2)
             conv_src_st.append(row_stride_i32(conv))
             conv_dst_st.append(row_stride_i32(conv_scratch))
             ssm_src.append(ssm.data_ptr())
@@ -1084,6 +1142,15 @@ class MambaAttnBackend(AttentionBackend):
                 draft_token_num=draft_token_num,
                 geometry=replay.geometry,
                 state_dtype=replay.state_dtype,
+            )
+        elif self._stage_bf16_prefixes:
+            commit_gdn_prefixes(
+                copy_tables["ssm_scratch"],
+                copy_tables["ssm_comp"],
+                src_tiled,
+                dst_rows,
+                dst_row_strides=copy_tables["ssm_element_stride"],
+                row_elements=copy_tables["ssm_bytes"] // torch.float32.itemsize,
             )
         else:
             copy_state_rows(
@@ -1685,19 +1752,47 @@ class MambaAttnBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return prefill outputs and final states, saving internal checkpoints.
 
-        Without checkpoint execution metadata, scan the full batch once.
-        Otherwise every request enters the body: crossing rows stop at their
-        checkpoint and other rows finish there. Compact batches pack only real
-        tails, initialized from body final state. Capacity batches reserve a
-        tail slot per request, including zero-input dummy tokens. A dummy scan
-        is not an identity update: its output, checkpoint destination and final
-        state writeback must all be masked. Each valid input token is computed
-        once while aligned checkpoints and final continuation states are kept.
+        A scan can save its own checkpoint or run without one. When the
+        backend needs separate scans, every request enters the body. Crossing
+        rows stop at their checkpoint and other rows finish there. Compact
+        batches pack only real tails, initialized from body final state.
+        Capacity batches reserve a tail slot per request, including zero-input
+        dummy tokens. A dummy scan is not an identity update. Mask its output,
+        checkpoint destination and final state writeback. Each valid input token
+        is computed once while both states are kept.
 
         ``seq_len`` is the physical input extent. ``num_real_tokens`` excludes
         padding for ordinary metadata, but can be the packed storage extent for
         capacity metadata; live GPU boundaries still govern scan work.
         """
+        if (
+            self._inline_gdn_checkpoint
+            and query.device.type == "npu"
+            and type(checkpoint_batch) is _PrefillCheckpointBatch
+            and checkpoint_blocks is not None
+            and ssm_states.dtype == recurrent_state.dtype == torch.float32
+            and ssm_states[0].is_contiguous()
+        ):
+            # The scan keeps the aligned state live for its own tail. The
+            # scheduler still owns both checkpoint and continuation blocks.
+            _reject_skip_term(D)
+            return _scan_gdn(
+                query,
+                key,
+                value,
+                recurrent_state,
+                self.forward_metadata.scan_query_start_loc,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                a=a,
+                b=b,
+                checkpoint=(
+                    checkpoint_batch.body_query_start_loc,
+                    checkpoint_blocks,
+                    ssm_states,
+                ),
+            )
+
         if checkpoint_blocks is None or checkpoint_batch is None:
             metadata = self.forward_metadata
             scan_query_start_loc = metadata.scan_query_start_loc
@@ -2564,11 +2659,15 @@ class MambaAttnBackend(AttentionBackend):
         b_b = b.view(batch_size, draft_token_num, -1)
 
         intermediate_states = None
-        if self.replay_ssm:
+        if self.replay_ssm or self._stage_bf16_prefixes:
             initial_state = ssm_comp
             initial_indices = state_in_blocks[:batch_size]
             output_state_indices = None
-            if self._tree_node_states is not None:
+            if self._stage_bf16_prefixes:
+                intermediate_states = ssm_scratch[: batch_size * draft_token_num].view(
+                    batch_size, draft_token_num, *ssm_comp.shape[1:]
+                )
+            elif self._tree_node_states is not None:
                 intermediate_states = self._tree_node_states[:batch_size]
         else:
             initial_state = ssm_scratch
@@ -2601,7 +2700,7 @@ class MambaAttnBackend(AttentionBackend):
             tree_ancestors=self._verify_ancestors(
                 batch_size, draft_token_num, num_value_heads
             ),
-            disable_state_update=self.replay_ssm,
+            disable_state_update=self.replay_ssm or self._stage_bf16_prefixes,
             solution=mtp_solution,
         ).reshape(1, seq_len, num_value_heads, head_v_dim)
 
@@ -2669,26 +2768,18 @@ class MambaAttnBackend(AttentionBackend):
             ``(core_attn_out, last_recurrent_state)``.
         """
         _reject_skip_term(D)
-        head_k_dim = query.shape[3]
-        beta = b.sigmoid()
-        g = fused_gdn_gating(A_log, a, dt_bias)
-        g = g.unsqueeze(0)
-        beta = beta.unsqueeze(0)
-
-        gdn_result = gdn_chunk_prefill(
+        return _scan_gdn(
             query,
             key,
             value,
-            g,
-            beta,
-            scale=head_k_dim**-0.5,
-            initial_state=recurrent_state,
-            cu_seqlens=query_start_loc,
-            qk_l2norm=True,
-            output_final_state=True,
-            output_h=False,
+            recurrent_state,
+            query_start_loc,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            a=a,
+            b=b,
+            checkpoint=None,
         )
-        return gdn_result.out, gdn_result.final_state
 
     def _prepare_prefill_scan_query_start_loc(
         self, query_start_loc: torch.Tensor

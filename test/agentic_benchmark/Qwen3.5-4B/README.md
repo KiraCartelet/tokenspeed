@@ -81,6 +81,8 @@ The pool size is per engine. Two layouts use the same two chips:
 | --- | --- | --- |
 | `attn_tp2` | `configs/attn_tp2.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | One eager TP=2 engine on `QWEN_PORT` (the baseline) |
 | `attn_tp2_graph` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE` | The same engine with decode NPU graphs |
+| `attn_tp2_graph_lookup` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --speculative-algorithm PROMPT_LOOKUP --speculative-num-steps 3 --speculative-num-draft-tokens 4` | [Request-local prompt lookup](PROMPT_LOOKUP.md) with greedy target verification. |
+| `attn_tp2_graph_lookup8` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --speculative-algorithm PROMPT_LOOKUP --speculative-num-steps 7 --speculative-num-draft-tokens 8` | [Eight-position verification](PROMPT_LOOKUP.md#verification-workspace) with the same history policy. |
 | `attn_tp2_graph_mixed` | `configs/attn_tp2_graph.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE --enable-mixed-batch` | Experimental mixed prefill/decode, graph replay only for pure decode |
 | `dp2_tp1` | `configs/dp2_tp1.sh MAX_TOTAL_TOKENS MAX_NUM_SEQS HOST_CACHE LOG_PREFIX` | Two eager TP=1 engines on `QWEN_PORT` + 10 and + 20, one per chip, behind an smg router on `QWEN_PORT` |
 
@@ -254,3 +256,42 @@ rank it reports:
 The decode verdict flags TP=2 when exposed communication including waiting
 exceeds 20% of the device step. Compare the TP=1 run's device step and free time
 to see what a replica would cost per step without collectives.
+
+## GDN checkpoint experiment on Ascend
+
+See the [checkpoint results](GDN_CHECKPOINT.md) for the three cache configurations.
+The [GDN convolution study](GDN_CONV.md) measures channel layout, recurrent
+tiling and checkpoint handling on Qwen3.5-27B and 4B.
+The [hybrid attention study](HYBRID_TURNS.md) breaks down state transfers,
+text positions and gating after a prefix hit.
+
+Use the same pair of chips and the same installed scheduler for each run.
+Compare the three-group recipe at `8e4e8761`, the two-group recipe at
+`91682adc`, and the two-group recipe with inline checkpoint writes.
+Each configuration uses the existing optimized kernels and decode graphs.
+The tight pool has 128 device and 256 host parents per rank.
+
+```bash
+export SMG_TOKENSPEED_SERVICER_WARMUP=fast
+bash test/agentic_benchmark/Qwen3.5-4B/tokenspeed/agentic_bench.sh \
+    --c8-only attn_tp2_graph_tightl2
+```
+
+For an isolated comparison on one chip, run the following from the repository
+root in the NPU environment, with one chip visible and the assets prepared.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+source test/agentic_benchmark/Qwen3.5-4B/tokenspeed/model_config.sh
+QWEN_EXPECTED_CHIPS=1
+source "$QWEN_BENCH_DIR/npu_env.sh"
+python3 "$QWEN_BENCH_DIR/profile_gdn_checkpoint.py"
+```
+
+The probe reuses identical synthetic inputs and 16 MiB parent strides for
+both implementations. It checks every output, continuation and checkpoint
+against the split scan with zero tolerance. NPU events time one layer from
+gating through recurrent checkpoint write and output assembly. The final
+continuation scatter, convolution, TP communication and scheduling are
+outside this interval. Each number is the median of eight 12-call means,
+alternating execution order after warmup.

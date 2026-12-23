@@ -446,7 +446,7 @@ def zero_byte_ranges(backing: torch.Tensor, ranges: list[tuple[int, int]]) -> No
     )
 
 
-@triton.jit(do_not_specialize=["num_fields"])
+@triton.jit(do_not_specialize=["num_fields", "num_ranges"])
 def _zero_page_fields_kernel(
     backing_ptr,
     pages_ptr,
@@ -454,22 +454,23 @@ def _zero_page_fields_kernel(
     # Runtime: the field count follows the cache group and the page count the
     # batch; neither may specialize the binary.
     num_fields,
+    num_ranges,
     BLOCK_SIZE: tl.constexpr,
 ):
-    entry = tl.program_id(0)
-    page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
-    field = fields_ptr + (entry % num_fields) * 3
-    range_offset = tl.load(field) + page * tl.load(field + 1)
-    range_size = tl.load(field + 2)
-    for start in range(
-        tl.program_id(1) * BLOCK_SIZE, range_size, tl.num_programs(1) * BLOCK_SIZE
-    ):
-        byte_offsets = start + tl.arange(0, BLOCK_SIZE)
-        tl.store(
-            backing_ptr + range_offset + byte_offsets,
-            0,
-            mask=byte_offsets < range_size,
-        )
+    for entry in range(tl.program_id(0), num_ranges, tl.num_programs(0)):
+        page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
+        field = fields_ptr + (entry % num_fields) * 3
+        range_offset = tl.load(field) + page * tl.load(field + 1)
+        range_size = tl.load(field + 2)
+        for start in range(
+            tl.program_id(1) * BLOCK_SIZE, range_size, tl.num_programs(1) * BLOCK_SIZE
+        ):
+            byte_offsets = start + tl.arange(0, BLOCK_SIZE)
+            tl.store(
+                backing_ptr + range_offset + byte_offsets,
+                0,
+                mask=byte_offsets < range_size,
+            )
 
 
 def zero_page_fields(
@@ -487,6 +488,10 @@ def zero_page_fields(
     need the largest page id on the host, so the caller must guarantee that
     every ``offset + page * stride + size`` lies within ``backing`` (the cache
     arena asserts this once per field when it builds the table).
+
+    On Ascend the product of grid dimensions must fit in 65,535 programs.
+    The kernel strides over both page-field pairs and tiles, so the cap
+    does not truncate large cache restores.
 
     Args:
         backing: Contiguous uint8 cache allocation.
@@ -517,15 +522,20 @@ def zero_page_fields(
     # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
     # large ones wide enough to occupy the device.
     tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
-    grid = (
-        num_ranges,
-        min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
-    )
+    tiles = min(tiles_per_range, triton.cdiv(max_field_bytes, block_size))
+    entries = num_ranges
+    if backing.device.type == "npu":
+        # Ascend flattens both grid axes into a single 16-bit coreDim.
+        # Preserve page parallelism first. Both axes stride over excess work.
+        entries = min(entries, 65535)
+        tiles = min(tiles, 65535 // entries)
+    grid = (entries, tiles)
     _zero_page_fields_kernel[grid](
         backing,
         pages,
         fields,
         fields.shape[0],
+        num_ranges,
         BLOCK_SIZE=block_size,
         num_warps=4,
     )
@@ -536,7 +546,7 @@ def zero_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer"])
+@triton.jit(do_not_specialize=["rows_per_layer", "first_row"])
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -545,6 +555,7 @@ def _copy_state_rows_kernel(
     src_rows_ptr,
     dst_rows_ptr,
     rows_per_layer,
+    first_row,
     ROW_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -558,7 +569,7 @@ def _copy_state_rows_kernel(
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    work_index = tl.program_id(0)
+    work_index = first_row + tl.program_id(0)
     chunk_index = tl.program_id(1)
     layer_index = work_index // rows_per_layer
 
@@ -649,21 +660,123 @@ def copy_state_rows(
         raise ValueError("row_bytes must be positive and divisible by 4")
 
     row_i32 = row_bytes // 4
-    block_i32 = 1024
+    block_i32 = 8192 if src_rows.device.type == "npu" else 1024
     chunks = triton.cdiv(row_i32, block_i32)
-    _copy_state_rows_kernel[(total, chunks)](
-        src_addresses,
-        dst_addresses,
-        src_row_strides,
-        dst_row_strides,
-        src_rows,
-        dst_rows,
-        total // num_layers,
-        ROW_I32=row_i32,
-        BLOCK_I32=block_i32,
-        ENABLE_PDL=enable_pdl,
-        **({"launch_pdl": True} if enable_pdl else {}),
-    )
+    # Ascend limits the product of grid dimensions to 65535. Keep a
+    # layer-major row number across launches so an odd last slice can
+    # start partway through a layer without shifting its address table.
+    limit = 65535 // chunks if src_rows.device.type == "npu" else total
+    for first_row in range(0, total, limit):
+        rows = min(total - first_row, limit)
+        _copy_state_rows_kernel[(rows, chunks)](
+            src_addresses,
+            dst_addresses,
+            src_row_strides,
+            dst_row_strides,
+            src_rows,
+            dst_rows,
+            total // num_layers,
+            first_row,
+            ROW_I32=row_i32,
+            BLOCK_I32=block_i32,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+
+
+@triton.jit(do_not_specialize=["batch_size", "first_row"])
+def _commit_gdn_prefixes(
+    Prefixes,
+    Pages,
+    SrcRows,
+    DstRows,
+    DstStrides,
+    batch_size,
+    first_row,
+    ELEMENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = first_row + tl.program_id(0)
+    dst = tl.load(DstRows + row).to(tl.int64)
+    if dst <= 0:
+        return
+    layer = row // batch_size
+    request = row % batch_size
+    # state_verify_commit_rows counts one convolution seed per request.
+    # req * (T + 1) + accepted -> req * T + (accepted - 1).
+    src = tl.load(SrcRows + row).to(tl.int64) - request - 1
+    prefixes = tl.cast(tl.load(Prefixes + layer), tl.pointer_type(tl.bfloat16))
+    pages = tl.cast(tl.load(Pages + layer), tl.pointer_type(tl.float32))
+    stride = tl.load(DstStrides + layer)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    state = tl.load(prefixes + src * ELEMENTS + col, col < ELEMENTS, other=0)
+    tl.store(pages + dst * stride + col, state.to(tl.float32), col < ELEMENTS)
+
+
+def commit_gdn_prefixes(
+    prefix_addresses: torch.Tensor,
+    page_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    *,
+    dst_row_strides: torch.Tensor,
+    row_elements: int,
+) -> None:
+    """Expand only the accepted BF16 prefix of each request into its FP32 page.
+
+    Args:
+        prefix_addresses: Per-layer uint64 addresses of dense [B, T, ...] states.
+        page_addresses: Per-layer uint64 addresses of FP32 page zero.
+        src_rows: Layer-major source indices from state_verify_commit_rows,
+            including its seed row in the numbering.
+        dst_rows: Destination pages from the same call. Skip null and negative pages.
+        dst_row_strides: Per-layer FP32 page strides in elements, as int64.
+        row_elements: Number of state elements in a single prefix.
+    """
+    total = src_rows.numel()
+    if total == 0:
+        return
+    layers = prefix_addresses.numel()
+    if (
+        layers == 0
+        or total % layers
+        or row_elements <= 0
+        or page_addresses.numel() != layers
+        or dst_row_strides.numel() != layers
+        or dst_rows.numel() != total
+        or prefix_addresses.dtype != torch.uint64
+        or page_addresses.dtype != torch.uint64
+        or dst_row_strides.dtype != torch.int64
+        or src_rows.dtype != torch.int32
+        or dst_rows.dtype != torch.int32
+        or any(
+            not t.is_contiguous() or t.device != src_rows.device
+            for t in (
+                prefix_addresses,
+                page_addresses,
+                src_rows,
+                dst_rows,
+                dst_row_strides,
+            )
+        )
+    ):
+        raise ValueError("Invalid GDN prefix or page tables")
+    block = 16384
+    chunks = triton.cdiv(row_elements, block)
+    # Ascend caps the product of the grid dimensions across all layers.
+    limit = 65535 // chunks
+    for first in range(0, total, limit):
+        _commit_gdn_prefixes[(min(total - first, limit), chunks)](
+            prefix_addresses,
+            page_addresses,
+            src_rows,
+            dst_rows,
+            dst_row_strides,
+            total // layers,
+            first,
+            row_elements,
+            block,
+        )
 
 
 @triton.jit(do_not_specialize=["batch_size"])

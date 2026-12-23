@@ -271,7 +271,8 @@ class EventLoop:
             )
         self._request_history_rows: RequestHistoryRows | None = (
             RequestHistoryRows()
-            if self.model_config.requires_request_token_history
+            if server_args.speculative_algorithm == "PROMPT_LOOKUP"
+            or self.model_config.requires_request_token_history
             else None
         )
 

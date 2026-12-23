@@ -169,6 +169,7 @@ class CacheFieldLayout:
     dtype: str
     field_offset_bytes: int
     page_stride_bytes: int
+    storage_order: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         cache_dtype_bytes(self.dtype)
@@ -485,9 +486,16 @@ class CacheFieldSpec:
     # stride to satisfy an alignment constraint (for example, a TMA row
     # stride). The planner applies this in bytes after group packing.
     page_stride_alignment_bytes: int = 1
+    # Optional permutation of payload axes from slowest to fastest.
+    # Without a permutation the declared shape is already in storage order.
+    storage_order: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         cache_dtype_bytes(self.dtype)
+        if self.storage_order is not None and sorted(self.storage_order) != list(
+            range(len(self.shape))
+        ):
+            raise ValueError(f"Invalid storage order for cache field {self.field_id!r}")
 
     @property
     def element_size(self) -> int:
@@ -945,6 +953,7 @@ def pack(
                 plane_id=field.plane_id,
                 shape=field.shape,
                 dtype=field.dtype,
+                storage_order=field.storage_order,
                 field_offset_bytes=field_offsets[field.field_id],
                 page_stride_bytes=plane_bytes[field.plane_id] // packing[group_id],
             )

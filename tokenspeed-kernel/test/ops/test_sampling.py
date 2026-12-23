@@ -489,3 +489,50 @@ def test_min_p_renorm_prob_empty_batch(device: str) -> None:
 
     assert out.shape == probs.shape
     assert out.dtype == probs.dtype
+
+
+def test_prompt_lookup_reuses_compilation_across_packed_layouts(device: str) -> None:
+    from tokenspeed_kernel.ops.sampling.prompt_lookup import (
+        _append_inputs,
+        _copy_continuation,
+        _lookup_blocks,
+        prompt_lookup,
+    )
+    from utils import assert_no_triton_compile
+
+    def propose(batch, num_extends):
+        history = torch.zeros((batch, 4096), dtype=torch.int32, device=device)
+        # The newest copy crosses a search block boundary.
+        history[:, 5:8] = torch.tensor([3, 4, 9], device=device)
+        history[:, 1023:1026] = torch.tensor([3, 4, 5], device=device)
+        inputs = torch.tensor([6, 7, 8, 3], dtype=torch.int32, device=device).repeat(
+            batch
+        )
+        offsets = torch.arange(batch + 1, device=device, dtype=torch.int32) * 4
+        accepted = torch.full((batch,), 4, dtype=torch.int32, device=device)
+        accepted[:num_extends] = 1
+        sampled = torch.full(
+            (num_extends + 4 * (batch - num_extends),),
+            4,
+            dtype=torch.int32,
+            device=device,
+        )
+        result = prompt_lookup(
+            history,
+            torch.full_like(accepted, 1100),
+            torch.arange(batch, device=device),
+            torch.ones(batch, dtype=torch.bool, device=device),
+            offsets,
+            inputs,
+            sampled,
+            accepted,
+            num_extends=num_extends,
+            prefill_outputs=num_extends,
+            width=4,
+        )
+        assert result.cpu().tolist() == [[4, 5, 0, 0]] * batch
+
+    propose(1, 1)
+    with assert_no_triton_compile(_append_inputs, _lookup_blocks, _copy_continuation):
+        propose(3, 0)
+        propose(5, 2)

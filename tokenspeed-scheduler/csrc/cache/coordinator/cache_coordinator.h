@@ -137,8 +137,8 @@ public:
 
         std::vector<std::vector<CacheKey>> group_keys;
         Tier device;
-        // Entries the Host tier holds beyond the Device hit. Admission loads
-        // these; nothing an admission touches can miss.
+        // Entries the Host tier holds beyond the Device boundary. Admission
+        // can claim individual Device copies within this extension.
         Tier host;
         // L3 only: the prefix the storage shadow (keys known to exist in the
         // remote store) extends beyond the Host hit, matched by the same
@@ -153,8 +153,8 @@ public:
         // Longer prefix-closed coverage worth materializing for non-closed groups.
         std::int32_t promotion_boundary_tokens{0};
         std::uint64_t access_epoch{0};
-        // Host L2 -> Device copies: an admission's Host prefix hits (unkeyed;
-        // their Device destinations are published at admission), or a
+        // Host L2 -> Device copies: missing rows of a Host prefix extension
+        // (unkeyed, destinations published at admission), or a
         // restore's published slots (keyed, re-published at the ACK).
         std::vector<BlockTransfer> load_pairs;
         // Restore only: snapshot pool -> Device copies of the private slots.
@@ -349,9 +349,10 @@ public:
     // One Host block per (group, bucket) entry, in the bucket of the Device
     // block it will mirror -- under page-cyclic sharding the owner of a Host
     // page must be the owner of its Device page, so a copy's two ends select
-    // the same rows on every rank. Free capacity first, then the group's own
-    // least valuable entries in the needed buckets, then whole parents of
-    // any group; a shortfall leaves an empty reference.
+    // the same rows on every rank. Use free slots first. With snapshot
+    // groups prefer whole parents across groups when they cover demand.
+    // Otherwise reuse same-bucket children before rebinding whole parents.
+    // A shortfall leaves an empty reference.
     HostAllocationBatch AcquireHostBlocks(std::span<const std::uint32_t> group_ids,
                                           std::span<const std::int32_t> buckets);
     CacheBlockRef AcquireHostBlock(std::uint32_t group_id, std::int32_t bucket);

@@ -390,7 +390,13 @@ class ModelExecutorConfig:
             else 1
         )
         rope_parameters = get_rope_parameters(model_config.hf_text_config)
-        model_is_mrope = bool(rope_parameters and "mrope_section" in rope_parameters)
+        # Text-only mRoPE repeats the same position on all three axes.
+        # A single table lookup avoids per-layer AICPU indexing on Ascend.
+        model_is_mrope = bool(
+            rope_parameters
+            and "mrope_section" in rope_parameters
+            and not (server_args.device == "npu" and server_args.language_model_only)
+        )
 
         # Spec verify commits positions up to physical_context_len - 1 for a
         # finished request lingering one overlap step. Rope cos/sin tables are
@@ -542,7 +548,8 @@ class ModelExecutor:
         self.runtime_states.init_ngram_state(ngram_context)
         self.runtime_states.init_request_token_history(
             config.physical_context_len
-            if model_runner.model_config.requires_request_token_history
+            if config.spec_algo == "PROMPT_LOOKUP"
+            or model_runner.model_config.requires_request_token_history
             else 0
         )
         if config.enable_speculative_sampling:
@@ -575,7 +582,10 @@ class ModelExecutor:
             # already happened in create_model_runner, right after both
             # models loaded. Here only the drafter instance is built and
             # wired to the target.
-            DrafterImpl = get_drafter_impl(config.spec_algo, draft_model_runner.model)
+            DrafterImpl = get_drafter_impl(
+                config.spec_algo,
+                draft_model_runner.model if draft_model_runner is not None else None,
+            )
             self.drafter = DrafterImpl(
                 spec_num_tokens=config.spec_num_tokens,
                 spec_num_steps=config.spec_num_steps,
@@ -1053,6 +1063,8 @@ class ModelExecutor:
         """
         from tokenspeed.runtime.layers.moe.expert import MoELayer
 
+        if self.drafter.draft_model_runner is None:
+            return
         tuned: set[tuple] = set()
         for layer in self.drafter.draft_model_runner.model.modules():
             if not isinstance(layer, MoELayer):
@@ -1289,7 +1301,12 @@ class ModelExecutor:
             name: view[rows]
             for name, view in self.input_buffers.ngram_model_kwargs(num_tokens).items()
         }
-        if self.runtime_states.has_request_token_history:
+        # Prompt lookup also owns a history row. Only models declaring the
+        # history input receive it as a forward keyword.
+        if (
+            self.runtime_states.has_request_token_history
+            and self.model_runner.model_config.requires_request_token_history
+        ):
             ib = self.input_buffers
             kwargs["request_token_history"] = (
                 self.runtime_states.request_token_history_view(
@@ -1762,7 +1779,7 @@ class ModelExecutor:
         # each as the per-rank token counts sizing its collectives
         # (idle_forward_global_num_tokens); every step runs the IDLE forward
         # over an empty window with its own spec_step_idx.
-        if self.drafter is not None:
+        if self.drafter is not None and self.drafter.draft_model_runner is not None:
             # A draft model that reads request-token history takes the view
             # on every forward; the idle rank hands it an empty one, as the
             # target's idle forward above does.

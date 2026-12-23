@@ -1233,6 +1233,18 @@ class ServerArgs:
                 )
 
     def resolve_speculative_decoding(self):
+        if self.speculative_algorithm == "PROMPT_LOOKUP":
+            if (
+                self.draft_model_path_use_base
+                or self.speculative_draft_model_path is not None
+            ):
+                raise ValueError(
+                    "PROMPT_LOOKUP uses request history and takes no draft model"
+                )
+            if self.sampling_backend != "greedy":
+                raise ValueError("PROMPT_LOOKUP requires --sampling-backend greedy")
+            if self.speculative_num_steps < 1:
+                raise ValueError("PROMPT_LOOKUP needs at least one proposed token")
         # Keep drafter backend consistent with the main model unless explicitly set.
         if (
             self.speculative_algorithm is not None
@@ -1277,7 +1289,7 @@ class ServerArgs:
         if self.speculative_algorithm is not None and self.speculative_eagle_topk != 1:
             self._validate_tree_speculation()
         elif (
-            self.speculative_algorithm in ("EAGLE3", "MTP")
+            self.speculative_algorithm in ("EAGLE3", "MTP", "PROMPT_LOOKUP")
             and self.speculative_num_draft_tokens != self.speculative_num_steps + 1
         ):
             raise ValueError(
@@ -3054,7 +3066,7 @@ class ServerArgs:
             "--speculative-algorithm",
             type=str,
             help="Speculative algorithm. In-tree: EAGLE3, MTP, DFLASH, "
-            "DSPARK; plugins may register more (validated after plugin "
+            "DSPARK, PROMPT_LOOKUP (greedy, no draft model). Plugins may register more (validated after plugin "
             "discovery).",
         )
         parser.add_argument(

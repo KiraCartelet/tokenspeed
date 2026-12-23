@@ -65,12 +65,18 @@ def _write_prefill_conv_checkpoints_kernel(
     state_channel_stride,
     state_position_stride,
     STATE_BLOCK: tl.constexpr,
+    CHANNEL_BLOCK: tl.constexpr,
 ):
     checkpoint_row = tl.program_id(0)
-    channel = tl.program_id(1)
+    channel = tl.program_id(1) * CHANNEL_BLOCK
     positions = tl.arange(0, STATE_BLOCK)
     live = (checkpoint_row < num_rows) & (channel < num_channels)
-    position_live = live & (positions < state_len)
+    if CHANNEL_BLOCK > 1:
+        # Channels are contiguous on Ascend. Keep all history positions of
+        # each channel in this program even when the two pages alias.
+        channel = channel + tl.arange(0, CHANNEL_BLOCK)[None, :]
+        positions = positions[:, None]
+    position_live = live & (positions < state_len) & (channel < num_channels)
 
     request_row = tl.load(rows + checkpoint_row, mask=live, other=0)
     sequence_start = tl.load(sequence_starts + checkpoint_row, mask=live, other=0)
@@ -86,13 +92,20 @@ def _write_prefill_conv_checkpoints_kernel(
 
     relative_token = checkpoint_len - state_len + positions
     from_raw = relative_token >= 0
-    raw_offsets = (
-        sequence_start + relative_token
-    ) * raw_token_stride + channel * raw_channel_stride
+    raw_token = sequence_start + relative_token
+    history_position = state_len + relative_token
+    if CHANNEL_BLOCK > 1:
+        # Ascend may issue a vector transfer before selecting masked lanes.
+        # A long append must never address history beyond the source page.
+        if destination < 0:
+            return
+        raw_token = tl.where(position_live & from_raw, raw_token, sequence_start)
+        history_position = tl.where(position_live & ~from_raw, history_position, 0)
+    raw_offsets = raw_token * raw_token_stride + channel * raw_channel_stride
     source_offsets = (
         source * state_page_stride
         + channel * state_channel_stride
-        + (state_len + relative_token) * state_position_stride
+        + history_position * state_position_stride
     )
     # Load the complete old-state window before any store. This makes the
     # operation safe even if a caller aliases source and destination pages.
@@ -179,7 +192,24 @@ def write_prefill_conv_checkpoints(
         raise ValueError("raw_inputs must be 2D and conv_states must be 3D")
     if not (rows.numel() == sequence_starts.numel() == checkpoint_seq_lens.numel()):
         raise ValueError("checkpoint row, start, and length counts must agree")
-    if not conv_states.is_cuda:
+    channel_tile = (
+        conv_states.device.type == "npu"
+        and conv_states.stride(1) == 1
+        and conv_states.shape[2] == 3
+        and raw_inputs.stride(1) == 1
+        and all(
+            index.is_contiguous()
+            for index in (
+                rows,
+                sequence_starts,
+                checkpoint_seq_lens,
+                state_in_blocks,
+                state_out_blocks,
+                checkpoint_blocks,
+            )
+        )
+    )
+    if not conv_states.is_cuda and not channel_tile:
         _torch_write_prefill_conv_checkpoints(
             raw_inputs,
             conv_states,
@@ -193,7 +223,9 @@ def write_prefill_conv_checkpoints(
         return
     state_len = conv_states.shape[-1]
     state_block = triton.next_power_of_2(state_len)
-    _write_prefill_conv_checkpoints_kernel[(rows.numel(), conv_states.shape[1])](
+    channel_block = 256 if channel_tile else 1
+    grid = (rows.numel(), triton.cdiv(conv_states.shape[1], channel_block))
+    _write_prefill_conv_checkpoints_kernel[grid](
         raw_inputs,
         conv_states,
         state_in_blocks,
@@ -211,6 +243,7 @@ def write_prefill_conv_checkpoints(
         conv_states.stride(1),
         conv_states.stride(2),
         STATE_BLOCK=state_block,
+        CHANNEL_BLOCK=channel_block,
     )
 
 
@@ -833,6 +866,34 @@ def write_prefill_recurrent_checkpoints(
         raise ValueError("recurrent checkpoint states must be four-dimensional")
     if checkpoint_state.shape[1:] != ssm_states.shape[1:]:
         raise ValueError("checkpoint and pool recurrent-state shapes must agree")
+    if (
+        checkpoint_state.device.type == "npu"
+        and checkpoint_state.is_contiguous()
+        and rows.ndim == checkpoint_blocks.ndim == 1
+        and rows.dtype in (torch.int32, torch.int64)
+        and checkpoint_blocks.dtype in (torch.int32, torch.int64)
+        and rows.device
+        == checkpoint_blocks.device
+        == ssm_states.device
+        == checkpoint_state.device
+        and checkpoint_state.shape[0] == rows.numel()
+        and checkpoint_state.dtype == ssm_states.dtype
+        and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
+        and checkpoint_state.untyped_storage().data_ptr()
+        != ssm_states.untyped_storage().data_ptr()
+    ):
+        # Boolean indexing would synchronize four times per layer to size
+        # the compacted tensors. Keep the packed extent and skip padding on device.
+        from tokenspeed_kernel_npu.ops.gdn import scatter_recurrent_state
+
+        scatter_recurrent_state(
+            ssm_states,
+            checkpoint_state,
+            rows.contiguous(),
+            checkpoint_blocks.contiguous(),
+            remap=True,
+        )
+        return
     if not checkpoint_state.is_cuda:
         active = rows >= 0
         destinations = checkpoint_blocks.index_select(0, rows[active]).to(torch.int64)

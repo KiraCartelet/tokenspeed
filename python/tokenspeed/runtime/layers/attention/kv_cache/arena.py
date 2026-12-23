@@ -192,20 +192,24 @@ class CacheArena:
         """
         dtype = getattr(torch, field.dtype)
         group = self.plan.group(field.group_id)
-        element_strides = []
+        spec = self._cache_group_specs_by_id[field.group_id]
+        if field.storage_order is not None and spec.family != "state":
+            raise ValueError(
+                f"Custom storage order requires a state field: {field.field_id}"
+            )
+        element_strides = [0] * len(field.shape)
         stride = 1
-        for extent in reversed(field.shape):
-            element_strides.append(stride)
-            stride *= extent
+        for axis in reversed(field.storage_order or range(len(field.shape))):
+            element_strides[axis] = stride
+            stride *= field.shape[axis]
         pages = self.buffer.view(dtype).as_strided(
             (group.page_count, *field.shape),
             (
                 field.page_stride_bytes // field.element_size,
-                *reversed(element_strides),
+                *element_strides,
             ),
             self.field_block_byte_offset(field.field_id, 0) // field.element_size,
         )
-        spec = self._cache_group_specs_by_id[field.group_id]
         if field.shape[0] != self.plan.prefix_granularity or spec.family == "state":
             return pages
         return pages.view(-1, *field.shape[1:])

@@ -22,8 +22,10 @@
 
 # Usage: agentic_bench.sh [--c8-only] CONFIG...
 #   CONFIG: <layout>_<profile>, layout attn_tp2 (one eager TP=2 engine),
-#   attn_tp2_graph (decode NPU graphs), attn_tp2_graph_mixed or dp2_tp1 (two eager
-#   TP=1 engines behind a cache-aware router), profile one of profiles.sh
+#   attn_tp2_graph (decode NPU graphs), attn_tp2_graph_mixed,
+#   attn_tp2_graph_lookup or attn_tp2_graph_lookup8 (four or eight positions),
+#   or dp2_tp1 (two eager TP=1 engines behind a cache-aware router).
+#   Use a profile from profiles.sh
 #   (ample, tight, or the cache experiments tightl2, tightseq6, tight192,
 #   tightjitter, amplejitter); e.g. attn_tp2_ample attn_tp2_tightl2.
 #   --c8-only replays only concurrency 8 (conversations 16-31, the same ones
@@ -34,7 +36,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/model_config.sh"
 source "${SCRIPT_DIR}/profiles.sh"
-USAGE="Usage: bash $0 [--c8-only] CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,attn_tp2_graph_mixed,dp2_tp1}_{${QWEN_PROFILES// /,}})"
+USAGE="Usage: bash $0 [--c8-only] CONFIG...   (CONFIG: {attn_tp2,attn_tp2_graph,attn_tp2_graph_mixed,attn_tp2_graph_lookup,attn_tp2_graph_lookup8,dp2_tp1}_{${QWEN_PROFILES// /,}})"
 SWEEP=full
 EXPECTED_CONCURRENCIES=(1 2 4 8)
 if [[ "${1:-}" == --c8-only ]]; then
@@ -54,7 +56,7 @@ HOST_CACHES=()
 REQUEST_RATES=()
 for CONFIG in "${CONFIGS[@]}"; do
     case "${CONFIG%_*}" in
-        attn_tp2 | attn_tp2_graph | attn_tp2_graph_mixed | dp2_tp1) ;;
+        attn_tp2 | attn_tp2_graph | attn_tp2_graph_mixed | attn_tp2_graph_lookup | attn_tp2_graph_lookup8 | dp2_tp1) ;;
         *) echo "Unknown layout in ${CONFIG}. ${USAGE}" >&2; exit 2 ;;
     esac
     if ! qwen_profile "${CONFIG##*_}"; then
@@ -133,6 +135,15 @@ for INDEX in "${!CONFIGS[@]}"; do
         if [[ "$LAYOUT" == attn_tp2_graph_mixed ]]; then
             LAYOUT=attn_tp2_graph
             EXTRA_FLAGS=(--enable-mixed-batch)
+        elif [[ "$LAYOUT" == attn_tp2_graph_lookup || "$LAYOUT" == attn_tp2_graph_lookup8 ]]; then
+            if [[ "$LAYOUT" == attn_tp2_graph_lookup8 ]]; then
+                WIDTH=8
+            else
+                WIDTH=4
+            fi
+            LAYOUT=attn_tp2_graph
+            EXTRA_FLAGS=(--speculative-algorithm PROMPT_LOOKUP
+                --speculative-num-steps "$((WIDTH - 1))" --speculative-num-draft-tokens "$WIDTH")
         fi
         setsid bash "${SCRIPT_DIR}/configs/${LAYOUT}.sh" "${SERVER_ARGS[@]}" "${EXTRA_FLAGS[@]}" \
             > "$SERVER_LOG" 2>&1 &

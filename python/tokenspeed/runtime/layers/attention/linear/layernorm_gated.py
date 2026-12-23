@@ -150,6 +150,9 @@ def rmsnorm_fn(
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
     block_m = ROWS_PER_PROGRAM if num_warps == 1 else 1
+    # Tile multiple 128-channel GDN heads per vector program on Ascend.
+    if x.device.type == "npu" and group_size == 128 and fp8_scale is None:
+        block_m = 16
     grid = (triton.cdiv(M, block_m), ngroups)
     with torch.get_device_module(x.device).device(x.device.index):
         _rms_norm_fwd_kernel[grid](

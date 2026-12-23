@@ -176,22 +176,30 @@ public:
         return true;
     }
 
-    // Appends one Device destination per Host hit, each in its Host block's
-    // bucket so the copy's two ends share an owner under page-cyclic sharding.
+    // Append the matched slots, keeping holes and already resident rows in
+    // place. Only a copied row needs a destination in its Host block's bucket.
     void AppendHostExtension(BlockPool& pool, BlockTable& table, std::vector<CacheBlockRef>&& host_block_refs,
-                             std::vector<BlockTransfer>& load_pairs) {
+                             PrefixMatch&& resident, std::vector<BlockTransfer>& load_pairs) {
         _assert(table.available_tokens_ == 0, "host extension must append on a full-page boundary");
         std::vector<std::int32_t> buckets;
-        for (const CacheBlockRef& block_ref : host_block_refs) {
-            if (block_ref) {
-                buckets.push_back(BucketOf(block_ref->Location()));
+        _assert(resident.blocks.empty() || resident.blocks.size() == host_block_refs.size(),
+                "Host extension shape mismatch");
+        for (std::size_t i = 0; i < host_block_refs.size(); ++i) {
+            if (host_block_refs[i] && (resident.blocks.empty() || !resident.blocks[i])) {
+                buckets.push_back(BucketOf(host_block_refs[i]->Location()));
             }
         }
         table.blocks_.reserve(table.blocks_.size() + host_block_refs.size());
         std::vector<CacheBlockRef> destination_refs = pool.AcquireBlocksInBuckets(group_id_, buckets);
         FatalCheck(destination_refs.size() == buckets.size(), "admission plan no longer fits the block pool");
         auto destination_it = destination_refs.begin();
-        for (CacheBlockRef& host_block_ref : host_block_refs) {
+        for (std::size_t i = 0; i < host_block_refs.size(); ++i) {
+            CacheBlockRef& host_block_ref = host_block_refs[i];
+            if (!resident.blocks.empty() && resident.blocks[i]) {
+                _assert(host_block_ref && resident.blocks[i].IsOwnedBy(pool), "invalid resident Host extension row");
+                table.blocks_.push_back(std::move(resident.blocks[i]));
+                continue;
+            }
             if (!host_block_ref) {
                 table.blocks_.emplace_back();
                 continue;

@@ -484,7 +484,12 @@ def _tiny_linear_attn():
     )
 
 
-def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields() -> None:
+@pytest.mark.parametrize(
+    "device,width", [("cpu", 1), ("cpu", 4), ("npu", 1), ("npu", 4), ("npu", 8)]
+)
+def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields(
+    device: str, width: int
+) -> None:
     layers = (LINEAR_ATTENTION, LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION) * 8
     config = AttnConfig(
         components=(
@@ -508,14 +513,20 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields() -> None:
                 tp_size=2,
             ),
         ),
-        **_model_wide_kwargs(prefix_granularity=128),
+        **_model_wide_kwargs(
+            prefix_granularity=128, device=device, speculative_num_draft_tokens=width
+        ),
     )
+    # Ascend reads the FP32 seed in place and stages only rounded prefixes.
+    conv_bytes = (width + 1) * 4096 * 3 * 2
+    ssm_bytes = (width * 2 if device == "npu" else (width + 1) * 4) * 16 * 128 * 128
+    workspace = 24 * config.max_bs * (conv_bytes + ssm_bytes) if width > 1 else 0
     setup = prepare_cache_setup(
         family="qwen_gdn",
         server_args=SimpleNamespace(
             prefix_granularity=128,
             max_total_tokens=None,
-            speculative_num_draft_tokens=0,
+            speculative_num_draft_tokens=width,
             speculative_eagle_topk=1,
         ),
         model_config=SimpleNamespace(
@@ -524,11 +535,12 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields() -> None:
         attn_config=config,
         draft_model_config=None,
         draft_attn_config=None,
-        cache_budget_bytes=4 * 16 * 1024**2,
+        cache_budget_bytes=4 * 16 * 1024**2 + workspace,
         probe_batch_rows=None,
-        decode_input_tokens=1,
+        decode_input_tokens=width,
         overlap_schedule_depth=0,
     )
+    assert setup.fixed_workspace_bytes == workspace
     plan = setup.spec.memory_plan
     assert plan.lcm_block_bytes == 16 * 1024**2
     assert {g.group_id: g.cache_blocks_per_lcm_block for g in plan.groups} == {
@@ -538,11 +550,15 @@ def test_qwen_gdn_packs_two_runs_without_aliasing_live_fields() -> None:
     }
     # Use the first two parents for the checkpoint and the third for KV.
     # Writing through the actual views also checks the shared conv offsets.
-    pool = _pool_over_new_arena(setup.spec, config, num_layers=len(layers))
+    # Bind the planned strides on CPU even when the target is Ascend.
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    pool = create_cache_pool(setup.spec, config, arena, num_layers=len(layers), rank=0)
     rows = []
     for layer, group in pool.state_group_by_layer.items():
         parent = 1 if group == "linear_attention_0" else 2
         conv, ssm = pool.get_state_buffers(layer)
+        assert conv.shape[1:] == (4096, 3)
+        assert conv.stride()[1:] == ((1, 4096) if device == "npu" else (3, 1))
         rows.extend((conv[parent], ssm[parent]))
     assert len(rows) == 48
     for i, row in enumerate(rows, 1):
